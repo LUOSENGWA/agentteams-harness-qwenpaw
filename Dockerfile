@@ -210,6 +210,15 @@ COPY scripts/patch-qwenpaw-driver-policy-reload.py /opt/agentteams/scripts/patch
 COPY scripts/patch-qwenpaw-matrix-cron-final.py /opt/agentteams/scripts/patch-qwenpaw-matrix-cron-final.py
 COPY scripts/patch-qwenpaw-startup-discovery.py /opt/agentteams/scripts/patch-qwenpaw-startup-discovery.py
 COPY scripts/patch-qwenpaw-private-cleanup.py /opt/agentteams/scripts/patch-qwenpaw-private-cleanup.py
+# AgentTeams ISSUE-6 (user decision 2026-11-21, bakein decision 2026-11-28):
+# L1 (permissionLevel=1/systemAdmin) operators bypass the runtime approval
+# gate.  The patch is baked into the image layer so controller-recreated
+# workers keep it; it only activates when the controller declares
+# QWENPAW_OPERATOR_PERMISSION_LEVEL=1 (L1/systemAdmin), so L2/L3 images are
+# behaviourally unchanged.  Kept in /opt (not /tmp) so the in-place runtime
+# upgrade orchestrator can re-apply it after an S3 package swap, like the
+# other qwenpaw patches above.
+COPY scripts/patch-qwenpaw-l1-approval-gate.py /opt/agentteams/scripts/patch-qwenpaw-l1-approval-gate.py
 # In-place runtime upgrade: two-phase orchestrator + checker CLI, kept next to
 # the patch script so the orchestrator's `$(dirname $0)` resolution finds both
 # the patch (re-applied after an S3 package swap) and the checker.
@@ -220,6 +229,7 @@ RUN /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-startup-d
     /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-driver-policy-reload.py && \
     /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-matrix-cron-final.py && \
     /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-private-cleanup.py && \
+    /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-l1-approval-gate.py && \
     /opt/venv/qwenpaw/bin/python /tmp/check_driver_policy_reload.py && \
     rm /tmp/check_driver_policy_reload.py
 
