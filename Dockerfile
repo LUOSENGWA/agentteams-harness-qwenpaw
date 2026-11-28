@@ -24,6 +24,12 @@ FROM ${AGENTTEAMS_CONTROLLER_IMAGE} AS agentteams-controller
 # ============ Final Image ============
 # Build the public CLI from the same pinned Core as the protocol assets.
 FROM higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/golang:1.26-alpine AS public-cli
+# The pinned base image may still carry Go 1.26.10 with GOTOOLCHAIN=local;
+# the Core go.mod requires go >= 1.26.11 (GO-2026-6859). Let the toolchain
+# fetch the exact patch release from GOPROXY instead of failing with
+# "go.mod requires go >= 1.26.11 (running go 1.26.10)". Mirrors the
+# agentteams-controller Dockerfile builder stage.
+ENV GOPROXY=https://goproxy.cn,direct GOTOOLCHAIN=auto
 WORKDIR /build
 COPY --from=agentteams /agentteams-controller/ ./
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
