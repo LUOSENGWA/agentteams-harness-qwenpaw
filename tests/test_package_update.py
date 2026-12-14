@@ -1195,3 +1195,24 @@ def test_agent_package_manager_rejects_archive_path_traversal(tmp_path: Path) ->
         raise AssertionError("expected unsafe archive path failure")
 
     assert not (tmp_path / "packages" / "staging-evil").exists()
+
+
+def test_agent_package_manager_reports_malformed_nacos_port(tmp_path: Path) -> None:
+    refs = [
+        "nacos://nacos.example.invalid:notaport/public/dev-worker/1.0.0",
+        "nacos://user:secret@nacos.example.invalid:99999/public/dev-worker",
+        "nacos://nacos.example.invalid:70000/public/dev-worker?authType=sts-agentteams",
+    ]
+    for index, ref in enumerate(refs):
+        manager = AgentPackageManager(
+            tmp_path / f"packages-{index}",
+            workspace_dir=tmp_path / f"workspace-{index}",
+        )
+        try:
+            manager.apply(_runtime_config_ref(tmp_path, ref, str(index)))
+        except RuntimeError as exc:
+            message = str(exc)
+            assert "invalid nacos agent package ref: port must be an integer" in message
+            assert "secret" not in message
+        else:
+            raise AssertionError(f"expected malformed nacos port failure for {ref}")
