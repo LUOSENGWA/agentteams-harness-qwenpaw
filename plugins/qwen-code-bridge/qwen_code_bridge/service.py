@@ -248,6 +248,27 @@ class CodingCliService:
                 return candidate
         return spec.bin_name
 
+    @classmethod
+    def resolve_binary(cls, cli_id: str) -> str:
+        """Absolute path of an installed managed CLI, or "" when absent.
+
+        The persisted install prefix is checked before PATH so the bridge
+        reports/drives the same binary that :meth:`_bin_path` probes and
+        installs.  Callers that also honor the persisted ``qwen_cli`` config
+        should do so first.
+        """
+        from shutil import which
+
+        from .registry import get_cli
+
+        spec = get_cli(cli_id)
+        if spec is None:
+            return ""
+        candidate = cls._bin_path(spec)
+        if candidate != spec.bin_name:
+            return candidate
+        return which(spec.bin_name) or ""
+
     @staticmethod
     def _load_settings(spec: CliSpec) -> dict[str, Any] | None:
         path = _expand(spec.settings_path)
