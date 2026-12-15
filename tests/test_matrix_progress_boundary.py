@@ -351,7 +351,6 @@ def test_internal_review_replay_uses_verified_ingress_and_existing_input(monkeyp
     channel._is_channel_disabled = Mock(return_value=False)
     channel._targeted_readiness_probe_reply = Mock(return_value=None)
     channel._strip_mention_prefix = Mock(return_value='Review')
-    channel._on_room_event = AsyncMock(wraps=channel._on_room_event)
     matrix = WorkerMatrix.__new__(WorkerMatrix)
     matrix.input = Mock(return_value=None)
     channel._task_execution = SimpleNamespace(matrix=matrix, lock=asyncio.Lock())
@@ -369,9 +368,14 @@ def test_internal_review_replay_uses_verified_ingress_and_existing_input(monkeyp
         assert accepted['intent'] == 'control'
         assert 'work' not in accepted
         matrix.input.return_value = accepted
-        channel._on_room_event.reset_mock()
+        channel._on_room_event = AsyncMock()
+        input_key, = sync.waiting
+        snapshot = {'state': {'rooms': {}, 'pending': [input_key]}}
+        await sync.dispatch(snapshot)
+        channel._on_room_event.assert_awaited_once_with(channel._client.rooms[room], current, input_key=input_key)
         assert await sync.inputs(room, [current]) == [accepted]
-        channel._on_room_event.assert_not_awaited()
+        await sync.dispatch(snapshot)
+        channel._on_room_event.assert_awaited_once()
         assignment['kind'] = 'unrelated'
         assert sync.handler(event('$other')) is None
 
