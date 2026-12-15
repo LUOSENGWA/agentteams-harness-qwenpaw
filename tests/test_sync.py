@@ -1583,3 +1583,55 @@ def test_background_retries_only_failed_paths_without_new_edits(tmp_path, monkey
     assert push_local(sync, cutoff) == []
     assert attempts.count('ok.txt') == 1
     assert attempts.count('retry.txt') == 3
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_audit_wal_upload_verifies_remote_before_recording(tmp_path, monkeypatch, conflict):
+    sync = _sync(tmp_path)
+    rel = ".qwenpaw/governance/audit.db-wal"
+    wal = sync.local_dir / rel
+    wal.parent.mkdir(parents=True)
+    wal.write_bytes(b"committed")
+    remote = b"old"
+    reads = []
+    monkeypatch.setattr(sync, "ensure_alias", lambda: None)
+    monkeypatch.setattr(sync, "_workspace_prompt_enabled", lambda: False)
+
+    def mc(op, *args, **kwargs):
+        nonlocal remote
+        if op == "stat":
+            info = {"status": "success", "type": "file", "size": len(remote),
+                    "etag": hashlib.md5(remote, usedforsecurity=False).hexdigest()}
+            return subprocess.CompletedProcess(args, 0, stdout=json.dumps(info))
+        if op == "cat":
+            reads.append(len(remote))
+            return subprocess.CompletedProcess(args, 0, stdout=remote)
+        assert op == "cp"
+        remote = b"concurrent" if conflict else Path(args[0]).read_bytes()
+        wal.write_bytes(b"newer local write")
+
+    monkeypatch.setattr(sync, "_mc", mc)
+    assert push_local(sync) == [rel]
+    assert reads == ([len(remote)] if conflict else [])
+    manifest = sync._load_sync_state()["roots"]["worker"][rel]
+    assert manifest["sha256"] == hashlib.sha256(remote).hexdigest()
+
+
+@pytest.mark.parametrize("etag", ["opaque", "a" * 32 + "-2"])
+def test_multipart_or_opaque_metadata_falls_back_to_exact_bytes(tmp_path, monkeypatch, etag):
+    sync = _sync(tmp_path)
+    wal = sync.local_dir / ".qwenpaw/governance/audit.db-wal"
+    wal.parent.mkdir(parents=True)
+    wal.write_bytes(b"unchanged")
+    calls = []
+    monkeypatch.setattr(sync, "ensure_alias", lambda: None)
+    monkeypatch.setattr(sync, "_workspace_prompt_enabled", lambda: False)
+
+    def mc(op, *args, **kwargs):
+        calls.append(op)
+        info = {"status": "success", "type": "file", "size": 9, "etag": etag}
+        return subprocess.CompletedProcess(args, 0, stdout=json.dumps(info) if op == "stat" else b"unchanged")
+
+    monkeypatch.setattr(sync, "_mc", mc)
+    assert push_local(sync) == []
+    assert calls == ["stat", "cat"]
