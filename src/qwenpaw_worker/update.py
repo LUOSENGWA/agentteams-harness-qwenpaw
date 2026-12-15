@@ -99,6 +99,17 @@ def _download_path_part(value: str, fallback: str) -> str:
     return re.sub(r"[^A-Za-z0-9._=-]+", "_", text).strip("._") or fallback
 
 
+def _nacos_port(parsed) -> int:
+    try:
+        port = parsed.port
+    except ValueError:
+        raise RuntimeError(
+            f"invalid nacos agent package ref: port must be an integer "
+            f"(host={parsed.hostname or 'unknown'})"
+        ) from None
+    return port or 8848
+
+
 def _string_list(value: Any) -> List[str]:
     if not isinstance(value, list):
         return []
@@ -621,7 +632,7 @@ class AgentPackageManager:
         host = parsed.hostname
         if not host:
             raise RuntimeError(f"invalid nacos agent package ref: missing host in {parsed.geturl()}")
-        port = parsed.port or 8848
+        port = _nacos_port(parsed)
 
         output_dir = self._nacos_download_output_dir(namespace, spec_name, version, label)
         target = output_dir / spec_name
@@ -702,7 +713,7 @@ class AgentPackageManager:
         host = parsed.hostname
         if not host:
             raise RuntimeError(f"invalid nacos agent package ref: missing host in {parsed.geturl()}")
-        port = parsed.port or 8848
+        port = _nacos_port(parsed)
         params = {"namespaceId": namespace, "name": spec_name}
         if version:
             params["version"] = version
@@ -836,7 +847,7 @@ class AgentPackageManager:
         host = parsed.hostname
         if not host:
             raise RuntimeError(f"invalid nacos agent package ref: missing host in {parsed.geturl()}")
-        port = parsed.port or 8848
+        port = _nacos_port(parsed)
         body = urlencode({"username": username, "password": password}).encode("utf-8")
         for path in ("/nacos/v3/auth/user/login", "/nacos/v1/auth/login"):
             request = urllib.request.Request(
