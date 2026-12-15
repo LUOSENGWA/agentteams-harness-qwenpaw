@@ -162,6 +162,7 @@ class FileSync:
         # this lock, so the same object is never uploaded concurrently
         # from two threads.
         self._push_lock = threading.Lock()
+        self._failed_pushes: set[Path] = set()
 
     def _mc(
         self,
@@ -1037,6 +1038,7 @@ def push_local(sync: FileSync, since: float = 0) -> List[str]:
 
 def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
     pushed = []
+    failed = set()
     local_dir = sync.local_dir
     if not local_dir.exists():
         return pushed
@@ -1050,11 +1052,16 @@ def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
             stat = path.stat()
             modified = stat.st_mtime
             if _native_database(path):
-                modified = max([modified, *(Path(str(path) + suffix).stat().st_mtime
-                                            for suffix in SQLITE_SIDECARS if Path(str(path) + suffix).exists())])
-            if modified <= since:
+                # The shared-memory index changes on reads, without a new commit.
+                for suffix in ("-wal", "-journal"):
+                    try:
+                        modified = max(modified, Path(str(path) + suffix).stat().st_mtime)
+                    except FileNotFoundError:
+                        pass
+            if modified <= since and path not in sync._failed_pushes:
                 continue
         except OSError:
+            failed.add(path)
             continue
 
         rel = path.relative_to(local_dir)
@@ -1098,8 +1105,12 @@ def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
             # from stale pulled state.
             sync._record_pushed("worker", rel.as_posix(), local_sha)
         except Exception as exc:
+            failed.add(path)
             logger.debug("push_local failed component=sync file=%s error_type=%s", rel, type(exc).__name__)
 
+    # The loop advances its timestamp even on partial success. Retry only
+    # surviving failed paths, still subject to the normal exclusion rules.
+    sync._failed_pushes = failed
     return pushed
 
 

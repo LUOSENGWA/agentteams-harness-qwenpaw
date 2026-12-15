@@ -1558,3 +1558,28 @@ def test_push_directories_waits_for_the_push_lock(tmp_path: Path, monkeypatch) -
     assert worker_errors == [], (
         f"push_directories raised in the worker thread: {worker_errors!r}"
     )
+
+
+def test_background_retries_only_failed_paths_without_new_edits(tmp_path, monkeypatch):
+    sync = _sync(tmp_path)
+    sync.local_dir.mkdir(parents=True)
+    for name in ('ok.txt', 'retry.txt'):
+        (sync.local_dir / name).write_text(name)
+    attempts = []
+    monkeypatch.setattr(sync, 'ensure_alias', lambda: None)
+    monkeypatch.setattr(sync, '_workspace_prompt_enabled', lambda: False)
+    monkeypatch.setattr(sync, '_cat_bytes', lambda key: None)
+
+    def upload(path, *args):
+        attempts.append(path.name)
+        if path.name == 'retry.txt' and attempts.count(path.name) < 3:
+            raise OSError('temporary storage failure')
+
+    monkeypatch.setattr(sync, '_upload_file', upload)
+    cutoff = time.time() + 10
+    assert push_local(sync) == ['ok.txt']
+    assert push_local(sync, cutoff) == []
+    assert push_local(sync, cutoff) == ['retry.txt']
+    assert push_local(sync, cutoff) == []
+    assert attempts.count('ok.txt') == 1
+    assert attempts.count('retry.txt') == 3
