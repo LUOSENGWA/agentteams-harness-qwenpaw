@@ -313,3 +313,66 @@ def test_planning_control_uses_source_identity_without_a_chat_placeholder():
     assert meta['org.agentteams.run_id'] == 'qwenpaw:message:!task:test:$planning'
     asyncio.run(channel._ensure_thread_root('!task:test', meta))
     channel._room_send_with_retry.assert_not_awaited()
+
+
+@pytest.mark.parametrize('kind,session', [
+    ('task_submitted', 'coordination-review:child:s1'),
+    ('main_task_ready', 'coordination-close-task:main'),
+])
+def test_internal_review_replay_uses_verified_ingress_and_existing_input(monkeypatch, kind, session):
+    from functools import partial
+    from nio import Event
+    import task_coordination
+    from worker_matrix_state import WorkerMatrix
+    from agentteams_matrix.managed_sync import ManagedNioSync
+
+    room, sender, own = '!task:test', '@worker:test', '@leader:test'
+    key, identity = 'org.agentteams.coordination', 'a' * 32
+    assignment = {'id': identity, 'kind': kind, 'main_task_id': 'main'}
+    if kind == 'task_submitted':
+        assignment.update(task_id='child', submission_id='s1')
+    packet = {'session_id': session + ':' + identity,
+              'channel_meta': {'room_id': room, 'sender_id': sender, 'agent_matrix_user_id': own,
+                               'teamharness_coordination': assignment},
+              'input': [{'content': [{'text': 'Review'}]}]}
+    records = {
+        'coordination/events/' + identity: {'control': packet, 'status': 'completed', 'actor': sender,
+                                           'recipient': own, 'room_id': room, 'native_id': 'matrix:$current'},
+        'tasks/child/meta': {'status': 'submitted', 'submission_id': 's1', 'main_task_id': 'main'},
+        'tasks/main/meta': {'status': 'in_progress', 'task_kind': 'main',
+                            'tasks': [{'task_id': 'child', 'status': 'completed'}]},
+    }
+    monkeypatch.setattr(task_coordination, 'notification',
+                        partial(task_coordination.notification, fetch=records.__getitem__))
+    channel = AgentTeamsMatrixChannel.__new__(AgentTeamsMatrixChannel)
+    channel._client = SimpleNamespace(rooms={room: SimpleNamespace(room_id=room)})
+    channel._user_id = own
+    channel._is_dm_room = AsyncMock(return_value=True)
+    channel._is_channel_disabled = Mock(return_value=False)
+    channel._targeted_readiness_probe_reply = Mock(return_value=None)
+    channel._strip_mention_prefix = Mock(return_value='Review')
+    channel._on_room_event = AsyncMock(wraps=channel._on_room_event)
+    matrix = WorkerMatrix.__new__(WorkerMatrix)
+    matrix.input = Mock(return_value=None)
+    channel._task_execution = SimpleNamespace(matrix=matrix, lock=asyncio.Lock())
+    sync = ManagedNioSync(channel, channel._task_execution)
+    sync.acl_denial = AsyncMock(return_value=None)
+
+    def event(event_id, actor=sender):
+        return Event.parse_event({'type': key, 'event_id': event_id, 'room_id': room, 'sender': actor,
+                                  'origin_server_ts': 1000, 'content': {key: packet, 'body': 'Review'}})
+
+    async def run():
+        assert await sync.inputs(room, [event('$old'), event('$current', '@other:test')]) == []
+        current = event('$current')
+        accepted, = await sync.inputs(room, [current])
+        assert accepted['intent'] == 'control'
+        assert 'work' not in accepted
+        matrix.input.return_value = accepted
+        channel._on_room_event.reset_mock()
+        assert await sync.inputs(room, [current]) == [accepted]
+        channel._on_room_event.assert_not_awaited()
+        assignment['kind'] = 'unrelated'
+        assert sync.handler(event('$other')) is None
+
+    asyncio.run(run())
