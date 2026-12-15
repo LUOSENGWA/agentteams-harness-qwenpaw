@@ -162,6 +162,7 @@ class FileSync:
         # this lock, so the same object is never uploaded concurrently
         # from two threads.
         self._push_lock = threading.Lock()
+        self._failed_pushes: set[Path] = set()
 
     def _mc(
         self,
@@ -254,6 +255,28 @@ class FileSync:
         if _looks_like_missing_object_error(result.stderr):
             return None
         logger.debug("mc cat failed component=sync key=%s returncode=%s", key, result.returncode)
+        return None
+
+    def _snapshot_matches(self, key: str, data: bytes) -> bool | None:
+        """Use size and a matching single-part content digest, otherwise read back."""
+        try:
+            result = self._mc("stat", "--json", self._object_path(key), check=False)
+            if result.returncode:
+                return None
+            info = json.loads(result.stdout)
+            if not isinstance(info, dict) or info.get("status") != "success" or info.get("type") != "file":
+                return None
+            size = info.get("size")
+            if type(size) is not int or size < 0:
+                return None
+            if size != len(data):
+                return False
+            # A multipart or opaque ETag is not a content hash. Never store
+            # the ETag as the manifest baseline, even on a match.
+            if info.get("etag") == hashlib.md5(data, usedforsecurity=False).hexdigest():
+                return True
+        except (OSError, subprocess.SubprocessError, ValueError, TypeError):
+            pass
         return None
 
     def _cat_bytes(self, key: str, timeout: float | None = None) -> Optional[bytes]:
@@ -1037,6 +1060,7 @@ def push_local(sync: FileSync, since: float = 0) -> List[str]:
 
 def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
     pushed = []
+    failed = set()
     local_dir = sync.local_dir
     if not local_dir.exists():
         return pushed
@@ -1050,11 +1074,16 @@ def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
             stat = path.stat()
             modified = stat.st_mtime
             if _native_database(path):
-                modified = max([modified, *(Path(str(path) + suffix).stat().st_mtime
-                                            for suffix in SQLITE_SIDECARS if Path(str(path) + suffix).exists())])
-            if modified <= since:
+                # The shared-memory index changes on reads, without a new commit.
+                for suffix in ("-wal", "-journal"):
+                    try:
+                        modified = max(modified, Path(str(path) + suffix).stat().st_mtime)
+                    except FileNotFoundError:
+                        pass
+            if modified <= since and path not in sync._failed_pushes:
                 continue
         except OSError:
+            failed.add(path)
             continue
 
         rel = path.relative_to(local_dir)
@@ -1070,8 +1099,11 @@ def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
                 # re-read at record time.
                 data = _file_bytes(path)
                 local_sha = hashlib.sha256(data).hexdigest()
-                remote = sync._cat_bytes(key)
-                if remote == data:
+                check_metadata = _native_database(path) or rel.as_posix() in {
+                    ".qwenpaw/governance/audit.db", ".qwenpaw/governance/audit.db-wal",
+                }
+                matches = sync._snapshot_matches(key, data) if check_metadata else None
+                if matches or (matches is None and sync._cat_bytes(key) == data):
                     # #1391: no upload needed, but the background push is the
                     # only writer that knows this content is now the remote
                     # baseline; record it so a later local edit survives the
@@ -1089,17 +1121,22 @@ def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
                 # #1391: bind the baseline to what the remote actually holds
                 # after the upload; a failed or empty read-back falls back
                 # to the pre-upload snapshot.
-                remote_after = sync._cat_bytes(key)
-                if remote_after is not None and remote_after != data:
-                    local_sha = hashlib.sha256(remote_after).hexdigest()
+                if not check_metadata or not sync._snapshot_matches(key, data):
+                    remote_after = sync._cat_bytes(key)
+                    if remote_after is not None and remote_after != data:
+                        local_sha = hashlib.sha256(remote_after).hexdigest()
             pushed.append(rel.as_posix())
             # #1391: background uploads are pushes too — without the manifest
             # entry the next startup mirror cannot tell a later unpushed edit
             # from stale pulled state.
             sync._record_pushed("worker", rel.as_posix(), local_sha)
         except Exception as exc:
+            failed.add(path)
             logger.debug("push_local failed component=sync file=%s error_type=%s", rel, type(exc).__name__)
 
+    # The loop advances its timestamp even on partial success. Retry only
+    # surviving failed paths, still subject to the normal exclusion rules.
+    sync._failed_pushes = failed
     return pushed
 
 

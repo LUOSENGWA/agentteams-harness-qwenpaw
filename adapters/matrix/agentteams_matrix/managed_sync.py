@@ -69,11 +69,13 @@ class ManagedNioSync:
     def handler(self, event):
         if isinstance(event, RoomMessageText):
             return self.channel._on_room_event
-        if isinstance(event, RoomMessageNotice) or getattr(event, "source", {}).get("type") == "org.agentteams.coordination":
+        internal = getattr(event, "source", {}).get("type") == "org.agentteams.coordination"
+        if isinstance(event, RoomMessageNotice) or internal:
             control = (getattr(event, "source", {}) or {}).get("content", {}).get("org.agentteams.coordination")
             meta = control.get("channel_meta", {}) if isinstance(control, dict) else {}
             assignment = meta.get("teamharness_coordination", {}) if isinstance(meta, dict) else {}
-            if isinstance(assignment, dict) and assignment.get("kind") in {"assistant_digest", "handoff"}:
+            kind = assignment.get("kind") if isinstance(assignment, dict) else None
+            if kind in ("assistant_digest", "handoff") or (internal and kind in ("task_submitted", "main_task_ready")):
                 return self.channel._on_room_event
         if isinstance(event, (RoomEncryptedImage, RoomEncryptedAudio, RoomEncryptedVideo, RoomEncryptedFile)):
             return self.channel._on_room_encrypted_media_event

@@ -136,3 +136,37 @@ def test_corrupt_native_history_never_replaces_the_last_remote_snapshot(tmp_path
     assert result['errors'][0]['path'].endswith('history.db')
     assert calls == []
     assert database.read_bytes().endswith(b'broken history')
+
+
+@pytest.mark.parametrize('limit', [1, 1024 * 1024])
+def test_background_ignores_shm_but_uploads_committed_wal(tmp_path, monkeypatch, limit):
+    root = tmp_path / 'worker'
+    db = root / '.qwenpaw/workspaces/default/history.db'
+    db.parent.mkdir(parents=True)
+    sync = FileSync(endpoint='http://storage', access_key='fixture', secret_key='fixture', bucket='bucket',
+                    worker_name='worker', local_dir=root, shared_dir=tmp_path / 'shared')
+    monkeypatch.setattr('qwenpaw_worker.sync.COMPARE_CONTENT_MAX_BYTES', limit)
+    monkeypatch.setattr(sync, 'ensure_alias', lambda: None)
+    reads, snapshots = [], []
+    monkeypatch.setattr(sync, '_cat_bytes', lambda key: reads.append(key))
+    monkeypatch.setattr(sync, '_mc', lambda op, source, dest, **kw: snapshots.append(Path(source).read_bytes()))
+    writer = sqlite3.connect(db)
+    try:
+        writer.execute('PRAGMA journal_mode=WAL')
+        writer.execute('PRAGMA wal_autocheckpoint=0')
+        writer.execute('CREATE TABLE history(n)')
+        writer.commit()
+        cutoff = db.stat().st_mtime + 10
+        os.utime(str(db) + '-shm', (cutoff + 1, cutoff + 1))
+        assert push_local(sync, cutoff) == []
+        assert not reads and not snapshots
+        writer.execute('INSERT INTO history VALUES (1)')
+        writer.commit()
+        os.utime(str(db) + '-wal', (cutoff + 2, cutoff + 2))
+        assert push_local(sync, cutoff) == [db.relative_to(root).as_posix()]
+        restored = tmp_path / 'restored.db'
+        restored.write_bytes(snapshots[0])
+        with sqlite3.connect(restored) as reader:
+            assert reader.execute('SELECT n FROM history').fetchall() == [(1,)]
+    finally:
+        writer.close()
