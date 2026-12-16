@@ -322,3 +322,80 @@ async def test_room_context_batches_parent_outside_page_and_skips_progress():
     assert await sync.room_context(record(room, "$new")) == ""
     sync.matrix.read_batch.assert_called_once_with([matrix_event_key(room, eid) for eid in ("$reply", "$parent")])
     sync.matrix.input.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_idle_context_is_not_reread_but_live_inputs_and_waiting_events_are():
+    rows = {"old": {"room_id": "!r", "intent": "context"}, "new": record("!r", "$new")}
+    sync = runner(rows)
+    batches = []
+    def read(keys):
+        batches.append(list(keys))
+        return {key: rows[key] for key in keys}
+    sync.matrix.read_batch = read
+    snapshot = {"input_batch": True, "state": {"pending": list(rows)}}
+    await sync.dispatch(snapshot)
+    await sync.dispatch(snapshot)
+    sync.waiting["old"] = ("!r", object())
+    await sync.dispatch(snapshot)
+    sync.waiting.clear()
+    await sync.dispatch({"state": {"pending": []}})
+    await sync.dispatch(snapshot)
+    assert batches == [["old", "new"], ["new"], ["old", "new"], ["old", "new"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status,required,allowed", [(404, False, True), (404, True, False), (403, False, False)])
+async def test_commit_reads_native_snapshots_once_and_only_skips_missing_legacy_rows(status, required, allowed):
+    from urllib.error import HTTPError
+    from agentteams_matrix.task_execution import TaskExecution
+    from worker_matrix_state import matrix_event_key
+
+    room = "!r"
+    ids = ["$1", "$2", "$3"]
+    keys = [matrix_event_key(room, eid) for eid in ids]
+    pending = [{"room_id": room, "event_id": eid} for eid in ids]
+    native = {"agent": {"state": {"middle_context": {"agentteams_session_receipts": pending}}}}
+    execution = TaskExecution.__new__(TaskExecution)
+    execution.channel = Mock()
+    execution.channel._workspace.session.get_session_state_dict = AsyncMock(return_value=native)
+    execution.matrix = Mock()
+    execution.matrix.native_current.return_value = False
+    def read(key):
+        if key == keys[1]:
+            raise RecoveryConflict("read failed") from HTTPError("", status, "", {}, None)
+        return {"etag": key}
+    execution.matrix.native_input.side_effect = read
+    commit = execution.commit_inputs("s", "u", room, ids + ids, keys if required else [keys[2]])
+    if allowed:
+        await commit
+        execution.matrix.input.assert_not_called()
+        assert execution.matrix.native_input.call_count == 3
+        assert [c.args[0] for c in execution.matrix.native_committed.call_args_list] == [keys[0], keys[2]]
+    else:
+        with pytest.raises(RecoveryConflict):
+            await commit
+        execution.matrix.native_committed.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_long_room_commits_ordered_native_inputs_in_bounded_batches():
+    from agentteams_matrix.task_execution import TaskExecution
+    from worker_matrix_state import matrix_event_key
+
+    ids = [f"${n}" for n in range(45)]
+    keys = [matrix_event_key("!r", eid) for eid in ids]
+    pending = [{"room_id": "!r", "event_id": eid} for eid in ids]
+    native = {"agent": {"state": {"middle_context": {"agentteams_session_receipts": pending}}}}
+    execution = TaskExecution.__new__(TaskExecution)
+    execution.channel = Mock()
+    execution.channel._workspace.session.get_session_state_dict = AsyncMock(return_value=native)
+    execution.matrix = Mock()
+    execution.matrix.native_current.return_value = False
+    execution.matrix.native_input.side_effect = lambda key: {"etag": key}
+    sizes = []
+    execution.matrix.native_committed.side_effect = lambda *_: sizes.append(execution.matrix.native_input.call_count)
+    await execution.commit_inputs("s", "u", "!r", ids, [keys[-1]])
+    assert sizes == [10] * 10 + [20] * 10 + [30] * 10 + [40] * 10 + [45] * 5
+    execution.matrix.input.assert_not_called()
+    assert [c.args[0] for c in execution.matrix.native_committed.call_args_list] == keys
