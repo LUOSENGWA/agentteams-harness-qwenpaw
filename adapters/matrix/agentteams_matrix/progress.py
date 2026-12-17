@@ -2,6 +2,7 @@
 import asyncio
 import json
 import logging
+import re
 import time
 
 
@@ -12,6 +13,8 @@ logger = logging.getLogger(__name__)
 class MatrixProgress:
     def __init__(self, send, run_id):
         self.send, self.run_id, self.calls = send, run_id, {}
+        self.child_count = 0
+        self.pending_children = {}
         self.closed = False
         self.segment = None
         self.supplements = set()
@@ -58,6 +61,33 @@ class MatrixProgress:
                 block = {**previous['block'], 'result': bounded(data.get('output')),
                          'status': 'succeeded' if data.get('state') == 'success' else 'failed',
                          'finished_at': int(time.time() * 1000)}
+                output = data.get('output')
+                output = output.strip() if isinstance(output, str) else ''
+                if block.get('subagents') and data['name'] == 'spawn_subagent':
+                    # Batch entries always run in the background. The SDK returns
+                    # SUCCESS even for individual submission errors.
+                    receipts = {int(i): text for i, text in re.findall(r'^\[(\d+)/\d+\] (.*)$', output, re.M)}
+                    children = []
+                    for i, child in enumerate(block['subagents'], 1):
+                        receipt = receipts.get(i, '') if previous['batch'] else output
+                        ticket = re.match(r'^\[TASK_ID: ([^\]\n]+)\]', receipt)
+                        if block['status'] == 'failed' or receipt.startswith('ERROR:') or output.startswith('ERROR:'):
+                            state = 'failed'
+                        elif ticket or previous['detached']:
+                            state = 'running'
+                            if ticket:
+                                self.pending_children[ticket[1]] = child
+                        else:
+                            state = 'completed'
+                        children.append({**child, 'status': state})
+                    block['subagents'] = children
+                elif data['name'] == 'check_agent_task' and block.get('subagents'):
+                    task_id = previous['task_id']
+                    prefix = f'[TASK_ID: {task_id}]\n[STATUS: finished]\n\nTask '
+                    if output.startswith((prefix + 'completed.', prefix + 'failed.')):
+                        state = 'completed' if output.startswith(prefix + 'completed.') else 'failed'
+                        block['subagents'] = [{**block['subagents'][0], 'status': state}]
+                        self.pending_children[task_id] = block['subagents'][0]
                 previous['block'] = block
                 await self.publish(block, previous['event_id'], segment=previous['segment'])
             elif not previous:
@@ -70,6 +100,7 @@ class MatrixProgress:
                 block = {'type': 'tool_call', 'tool_call_id': identity, 'tool_name': data['name'],
                          'arguments': bounded(arguments), 'status': 'running',
                          'started_at': int(time.time() * 1000)}
+                details = {}
                 if data['name'] == 'spawn_subagent' and isinstance(arguments, dict):
                     batch = arguments.get('batch')
                     if isinstance(batch, str):
@@ -78,12 +109,29 @@ class MatrixProgress:
                         except ValueError:
                             batch = None
                     tasks = batch if isinstance(batch, list) and batch else [arguments]
-                    labels = [progress_text(row['task']).strip().split('\n', 1)[0][:80] for row in tasks[:4]
-                              if isinstance(row, dict) and isinstance(row.get('task'), str) and row['task'].strip()]
-                    block.update(subagent_action='spawn_agent', subagent_target='、'.join(labels))
+                    details['batch'] = bool(isinstance(batch, list) and batch)
+                    details['detached'] = details['batch'] or str(arguments.get('background')).lower() in ('true', '1', 'yes')
+                    children = []
+                    for row in tasks:
+                        if not isinstance(row, dict):
+                            continue
+                        self.child_count += 1
+                        label = row.get('name') or row.get('agent_name')
+                        title = row.get('task')
+                        children.append({'id': f'child-{self.child_count}',
+                                         'name': progress_text(label.strip())[:48] if isinstance(label, str) and label.strip() else f'QwenPaw-{self.child_count}',
+                                         'task': progress_text(title.strip().split('\n', 1)[0])[:120] if isinstance(title, str) else '',
+                                         'status': 'running'})
+                    block.update(subagent_action='spawn_agent', subagents=children,
+                                 subagent_target='、'.join(child['task'][:80] for child in children[:4]))
+                elif data['name'] == 'check_agent_task' and isinstance(arguments, dict):
+                    task_id = arguments.get('task_id')
+                    if isinstance(task_id, str) and task_id in self.pending_children:
+                        block.update(subagent_action='wait_agent', subagents=[self.pending_children[task_id]])
+                        details['task_id'] = task_id
                 segment = self.segment
                 self.calls[identity] = {'block': block, 'event_id': await self.publish(block, segment=segment),
-                                        'segment': segment}
+                                        'segment': segment, **details}
 
     async def finish(self, kind='quiet'):
         if self.closed:
