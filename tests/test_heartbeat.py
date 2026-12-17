@@ -361,11 +361,15 @@ def test_agent_status_report_fields_projection() -> None:
     }
 
 
-def test_agent_status_running_maps_last_active_to_now() -> None:
+def test_running_uses_latest_turn_activity_without_refreshing_on_heartbeat() -> None:
     from qwenpaw_worker.heartbeat import derive_last_active_at
 
-    value = derive_last_active_at({"status": "running"})
-    assert value is not None and value.endswith("Z")
+    assert derive_last_active_at({"status": "running"}) is None
+    status = {"status": "running", "running_task_count": 1,
+              "last_run_at": "2026-05-13T00:01:00Z", "last_finish_at": "2026-05-13T00:02:00Z"}
+    assert derive_last_active_at(status) == "2026-05-13T00:02:00Z"
+    status["last_run_at"] = "2026-05-13T00:03:00Z"
+    assert derive_last_active_at(status) == "2026-05-13T00:03:00Z"
 
 
 @pytest.mark.anyio
@@ -391,6 +395,8 @@ async def test_agent_status_change_triggers_immediate_report(
         {"status": "idle", "running_task_count": 0,
          "last_run_at": None, "last_finish_at": "2026-09-14T09:50:00Z"}
     )
+    # A short turn completed between two polls while status stayed idle.
+    payloads.append({**payloads[0], "last_finish_at": "2026-09-14T09:59:00Z"})
     payloads.append(
         {"status": "running", "running_task_count": 1,
          "last_run_at": "2026-09-14T10:00:00Z", "last_finish_at": None}
@@ -399,16 +405,16 @@ async def test_agent_status_change_triggers_immediate_report(
     def check(_port):
         return "ready", "qwenpaw ready", {}
 
-    async def cancel_after_second_tick(_seconds):
+    async def cancel_after_third_tick(_seconds):
         nonlocal ticks
         ticks += 1
-        if ticks >= 2:
+        if ticks >= 3:
             raise asyncio.CancelledError
 
     monkeypatch.setenv("AGENTTEAMS_CONTROLLER_URL", f"http://127.0.0.1:{server.server_port}")
     monkeypatch.setattr("qwenpaw_worker.heartbeat.check_qwenpaw_heartbeat", check)
     monkeypatch.setattr("qwenpaw_worker.heartbeat.get_qwenpaw_agent_status", agent_status)
-    monkeypatch.setattr("qwenpaw_worker.heartbeat.asyncio.sleep", cancel_after_second_tick)
+    monkeypatch.setattr("qwenpaw_worker.heartbeat.asyncio.sleep", cancel_after_third_tick)
 
     try:
         with pytest.raises(asyncio.CancelledError):
@@ -425,9 +431,10 @@ async def test_agent_status_change_triggers_immediate_report(
 
     post_bodies = [json.loads(r["body"]) for r in requests if r["method"] == "POST"]
     # tick 1: ready + first interval (change report suppressed pre-ready)
-    # tick 2: change-driven report for the flip to running
-    assert len(post_bodies) == 3
+    # tick 2: new finish time, tick 3: flip to running
+    assert len(post_bodies) == 4
     assert post_bodies[0]["agentStatus"] == "idle"
-    assert post_bodies[2]["agentStatus"] == "running"
-    assert post_bodies[2]["runningTaskCount"] == 1
-    assert post_bodies[2]["lastActiveAt"].endswith("Z")
+    assert post_bodies[2]["lastActiveAt"] == "2026-09-14T09:59:00Z"
+    assert post_bodies[3]["agentStatus"] == "running"
+    assert post_bodies[3]["runningTaskCount"] == 1
+    assert post_bodies[3]["lastActiveAt"] == "2026-09-14T10:00:00Z"

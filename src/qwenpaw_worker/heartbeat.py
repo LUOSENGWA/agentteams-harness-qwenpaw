@@ -110,9 +110,7 @@ def derive_last_active_at(payload: Dict[str, Any] | None) -> str | None:
     """Map an agent-status payload to the controller lastActiveAt field."""
     if payload is None:
         return None
-    if payload.get("status") == "running":
-        return _rfc3339_utc(datetime.now(timezone.utc))
-
+    # Running state protects active turns independently of the activity timestamp.
     candidates = [
         _parse_rfc3339(payload.get("last_finish_at")),
         _parse_rfc3339(payload.get("last_run_at")),
@@ -249,7 +247,7 @@ async def run_worker_heartbeat_loop(
     ready_reported = False
     next_report_at = 0.0
     last_status: tuple[str, str] | None = None
-    last_agent_status_key: tuple[str, int | None, tuple[str, ...]] | None = None
+    last_agent_status_key: tuple[str | None, int | None, str | None, tuple[str, ...]] | None = None
 
     logger.info(
         "qwenpaw heartbeat loop started component=heartbeat worker=%s port=%s local_interval_seconds=%s "
@@ -289,6 +287,7 @@ async def run_worker_heartbeat_loop(
                 agent_status_key = (
                     (agent_status or {}).get("status"),
                     (agent_status or {}).get("running_task_count"),
+                    last_active_at,
                     tuple(warnings),
                 )
                 if agent_status_key != last_agent_status_key:
