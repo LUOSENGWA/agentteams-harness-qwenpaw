@@ -32,6 +32,8 @@ PROTECTED_RESTORE_HEADROOM_BYTES = 1024 * 1024
 SYNC_STATE_VERSION = 1
 
 SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
+# The image wrapper executes mc.bin, whose default config directory is .mc.bin.
+_MC_CONFIG_DIRS = (".mc", ".mc.bin")
 
 
 def _native_database(path: Path) -> bool:
@@ -531,6 +533,8 @@ class FileSync:
         # fallback for an mc implementation that ignores excludes; it must not
         # be the only thing standing between a disk-full pull and data loss.
         exclude_args: List[str] = ["--exclude", "credentials/**"]
+        for name in _MC_CONFIG_DIRS:
+            exclude_args.extend(("--exclude", f"{name}/**", "--exclude", f"**/{name}/**"))
         if remote_prefix == self.remote_prefix:
             import yaml
             from agentteams_workspace_prompt import workspace_prompt_enabled
@@ -646,7 +650,9 @@ class FileSync:
                 rel = path.resolve().relative_to(local_root)
             except ValueError:
                 raise ValueError(f"path is outside worker storage root: {path}") from None
-            if workspace_prompt and rel.as_posix() in _WORKSPACE_PROMPT_FILES:
+            if any(part in _MC_CONFIG_DIRS for part in rel.parts) or (
+                workspace_prompt and rel.as_posix() in _WORKSPACE_PROMPT_FILES
+            ):
                 continue
             key = f"{self.remote_prefix}/{rel.as_posix()}"
             data: Optional[bytes] = None
@@ -708,6 +714,8 @@ class FileSync:
                 rel = directory.resolve().relative_to(local_root)
             except ValueError:
                 raise ValueError(f"directory is outside worker storage root: {directory}") from None
+            if any(part in _MC_CONFIG_DIRS for part in rel.parts):
+                continue
             remote = self._object_path(f"{self.remote_prefix}/{rel.as_posix()}")
             # #1391: a directory push must not overwrite a newer remote
             # object. Files changed on both sides since the last push are
@@ -720,25 +728,29 @@ class FileSync:
             # otherwise be recorded as pushed).
             snapshots: List[tuple[str, str]] = []
             databases: List[Path] = []
-            database_excludes: List[str] = []
+            excludes: List[str] = []
             for path in sorted(directory.rglob("*")):
                 if not path.is_file() or path.is_symlink():
                     continue
-                rel_to_dir = path.relative_to(directory).as_posix()
+                relative_path = path.relative_to(directory)
+                rel_to_dir = relative_path.as_posix()
+                if any(part in _MC_CONFIG_DIRS for part in relative_path.parts):
+                    excludes.append(rel_to_dir)
+                    continue
                 if workspace_prompt and (rel / rel_to_dir).as_posix() in _WORKSPACE_PROMPT_FILES:
-                    database_excludes.append(rel_to_dir)
+                    excludes.append(rel_to_dir)
                     continue
                 if _native_database(path):
                     databases.append(path)
-                    database_excludes.append(rel_to_dir)
+                    excludes.append(rel_to_dir)
                     continue
                 if _database_sidecar(path):
-                    database_excludes.append(rel_to_dir)
+                    excludes.append(rel_to_dir)
                     continue
                 snapshots.append((rel_to_dir, _sha256_file(path)))
             extra_args: List[str] = []
-            for conflict in [*conflicts, *database_excludes]:
-                extra_args.extend(["--exclude", conflict])
+            for pattern in [*conflicts, *excludes]:
+                extra_args.extend(["--exclude", pattern])
             try:
                 self._mc(
                     "mirror",
@@ -1062,7 +1074,7 @@ def _skip_background_push(rel: Path, workspace_prompt: bool = False) -> bool:
     )
     if any(rel_path == prefix or rel_path.startswith(f"{prefix}/") for prefix in excluded_prefixes):
         return True
-    excluded_dirs = {".cache", ".local", ".mc", "__pycache__", "logs"}
+    excluded_dirs = {".cache", ".local", "__pycache__", "logs", *_MC_CONFIG_DIRS}
     if any(part in excluded_dirs for part in rel.parts):
         return True
     excluded_files = {".DS_Store", "qwenpaw.log", "heartbeat.json", "token_usage.json"}
