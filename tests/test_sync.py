@@ -50,6 +50,10 @@ def test_mirror_all_restores_worker_and_shared_storage(tmp_path: Path, monkeypat
             "--overwrite",
             "--exclude",
             "credentials/**",
+            "--exclude", ".mc/**",
+            "--exclude", "**/.mc/**",
+            "--exclude", ".mc.bin/**",
+            "--exclude", "**/.mc.bin/**",
             "--exclude", ".qwenpaw/workspaces/**/*-wal",
             "--exclude", ".qwenpaw/workspaces/**/*-shm",
             "--exclude", ".qwenpaw/workspaces/**/*-journal",
@@ -61,6 +65,10 @@ def test_mirror_all_restores_worker_and_shared_storage(tmp_path: Path, monkeypat
             "--overwrite",
             "--exclude",
             "credentials/**",
+            "--exclude", ".mc/**",
+            "--exclude", "**/.mc/**",
+            "--exclude", ".mc.bin/**",
+            "--exclude", "**/.mc.bin/**",
             "--exclude", ".qwenpaw/workspaces/**/*-wal",
             "--exclude", ".qwenpaw/workspaces/**/*-shm",
             "--exclude", ".qwenpaw/workspaces/**/*-journal",
@@ -248,6 +256,8 @@ def test_push_local_uploads_worker_files_but_skips_controller_owned_state(tmp_pa
         ".qwenpaw/workspaces/default/file_store/a.bin": "file",
         "runtime/runtime.yaml": "desired: {promptSource: workspace-v1}" if workspace_prompt else "desired: {state: Running}",
         "credentials/token": "secret",
+        ".mc/config.json": "old alias configuration",
+        ".mc.bin/config.json": "current alias configuration",
         "shared/tasks/t-1/result.md": "team shared",
         "global-shared/reference.md": "global shared",
     }
@@ -295,6 +305,9 @@ def test_push_paths_persists_selected_migration_files_in_order(tmp_path: Path, m
     session.parent.mkdir(parents=True)
     session.write_text("legacy-session", encoding="utf-8")
     marker.write_text("copaw-to-qwenpaw\n", encoding="utf-8")
+    mc_config = sync.local_dir / ".mc.bin" / "config.json"
+    mc_config.parent.mkdir()
+    mc_config.write_text("local alias", encoding="utf-8")
     uploads = []
 
     monkeypatch.setattr(sync, "ensure_alias", lambda: None)
@@ -306,7 +319,7 @@ def test_push_paths_persists_selected_migration_files_in_order(tmp_path: Path, m
 
     monkeypatch.setattr(sync, "_mc", fake_mc)
 
-    assert sync.push_paths([session, marker]) == [
+    assert sync.push_paths([session, mc_config, marker]) == [
         ".qwenpaw/workspaces/default/chats.json",
         ".qwenpaw/.copaw-migrated",
     ]
@@ -322,6 +335,9 @@ def test_push_directories_mirrors_migration_roots(tmp_path: Path, monkeypatch) -
     secret_dir = sync.local_dir / ".qwenpaw.secret"
     working_dir.mkdir(parents=True)
     secret_dir.mkdir()
+    nested_mc_dir = working_dir / ".mc.bin"
+    nested_mc_dir.mkdir()
+    (nested_mc_dir / "config.json").write_text("local alias", encoding="utf-8")
     commands = []
 
     monkeypatch.setattr(sync, "ensure_alias", lambda: None)
@@ -332,13 +348,14 @@ def test_push_directories_mirrors_migration_roots(tmp_path: Path, monkeypatch) -
 
     monkeypatch.setattr(sync, "_mc", fake_mc)
 
-    assert sync.push_directories([working_dir, secret_dir]) == [".qwenpaw", ".qwenpaw.secret"]
+    assert sync.push_directories([working_dir, secret_dir, nested_mc_dir]) == [".qwenpaw", ".qwenpaw.secret"]
     assert commands == [
         (
             "mirror",
             f"{working_dir}/",
             "agentteams/agentteams-storage/agents/worker-a/.qwenpaw/",
             "--overwrite",
+            "--exclude", ".mc.bin/config.json",
         ),
         (
             "mirror",
