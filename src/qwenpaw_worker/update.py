@@ -1531,6 +1531,15 @@ class RuntimeUpdater:
         # Always reconcile policy after it; the policy methods are differential.
         self._apply_channel_policy(config)
         self._apply_team_context_prompt(config)
+        approval_applied = False
+        try:
+            approval_applied = self._apply_approval_mode(config)
+        except Exception as exc:
+            logger.warning(
+                "approval mode apply deferred component=update worker=%s error=%s",
+                self.config.worker_name,
+                exc,
+            )
 
         applied_package = self._applied_agent_package_dir
         package_mcp_clients = self._package_mcp_clients
@@ -1599,12 +1608,8 @@ class RuntimeUpdater:
                 self.adapter_apply()
             adapter_applied = True
 
-        from runtime_control import approval_mode
-        mode = approval_mode(config.raw)
-        if mode:
-            if self.api_client is None:
-                raise RuntimeError("QwenPaw API client is required for Agent approval configuration")
-            self.api_client.configure_agent("default", {"approval_level": "OFF" if mode == "allow" else "AUTO"})
+        if not approval_applied:
+            self._apply_approval_mode(config)
         self.current_config = config
         logger.info(
             "runtime config apply complete component=update worker=%s generation=%s changed=%s "
@@ -1760,6 +1765,20 @@ class RuntimeUpdater:
             self.config.agent_role = role
             os.environ["AGENTTEAMS_AGENT_ROLE"] = role
             os.environ["AGENTTEAMS_WORKER_ROLE"] = role
+
+    def _apply_approval_mode(self, config: MemberRuntimeConfig) -> bool:
+        from runtime_control import approval_mode
+
+        mode = approval_mode(config.raw)
+        if not mode:
+            return False
+        if self.api_client is None:
+            raise RuntimeError("QwenPaw API client is required for Agent approval configuration")
+        self.api_client.configure_agent(
+            "default",
+            {"approval_level": "OFF" if mode == "allow" else "AUTO"},
+        )
+        return True
 
     def _apply_model(self, config: MemberRuntimeConfig) -> None:
         desired = self._model_desired_state(config)

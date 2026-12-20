@@ -185,6 +185,27 @@ def test_agent_approval_mode_uses_native_profile(tmp_path, monkeypatch):
         assert api.agent_updates[-1] == ('default', {'approval_level': level})
 
 
+def test_agent_approval_mode_applies_before_late_apply_failure(tmp_path, monkeypatch):
+    monkeypatch.delenv('TEAMHARNESS_RUNTIME_CONFIG', raising=False)
+    api = _FakeQwenPawApi()
+
+    def fail_adapter():
+        raise RuntimeError("adapter failure")
+
+    updater = _runtime_updater(
+        _config(tmp_path),
+        api_client=api,
+        adapter_apply=fail_adapter,
+    )
+    config = MemberRuntimeConfig(path=tmp_path / 'runtime.yaml', raw={
+        'member': {'runtimeName': 'worker-a', 'runtime': 'qwenpaw'},
+        'desired': {'approvalMode': 'allow'},
+    })
+    with pytest.raises(RuntimeError, match="adapter failure"):
+        updater.apply_once(config)
+    assert api.agent_updates[-1] == ('default', {'approval_level': 'OFF'})
+
+
 def test_runtime_updater_syncs_and_enables_assigned_skills(tmp_path: Path) -> None:
     config = _config(tmp_path)
     synced = []
