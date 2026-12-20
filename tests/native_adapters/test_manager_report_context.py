@@ -168,6 +168,29 @@ def test_api_assignment_checks_execution_fence_before_model(monkeypatch, status,
     assert bool(injected) is not skip
 
 
+@pytest.mark.parametrize("generation_matches,skip", [
+    (True, False),
+    (False, True),
+])
+def test_assignment_generation_fields_read_from_metadata_json(monkeypatch, generation_matches, skip):
+    # The controller API mirrors the tasks table without top-level
+    # materialization of the coordination generation fields, which live in
+    # the metadata_json column; the gate must overlay them before checking.
+    spec = importlib.util.spec_from_file_location("metadata_json_plugin", SOURCE)
+    plugin = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(plugin)
+    monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "worker")
+    nonce = "d1" if generation_matches else "old-generation"
+    monkeypatch.setattr(plugin, "_controller_json", lambda path: {
+        "task_id": "t", "project_uid": "p-uid", "status": "assigned",
+        "metadata_json": {"notifyTxn": nonce, "assigned_to": "@worker:test", "project_id": "p"}})
+    meta = {"agent_matrix_user_id": "@worker:test", "teamharness_coordination": {
+        "kind": "task_assigned", "task_id": "t", "project_id": "p", "delivery_id": "d1"}}
+    ctx = SimpleNamespace(request=SimpleNamespace(request_context={"teamharness_coordination": meta}),
+        agent=SimpleNamespace(), extras={}, inject_context=lambda text, **kw: None)
+    assert asyncio.run(plugin._manager_report_context(ctx)) is skip
+
+
 def test_result_review_uses_acceptance_tools_without_reexecuting_worker_work(monkeypatch):
     spec = importlib.util.spec_from_file_location("review_tools_plugin", SOURCE)
     plugin = importlib.util.module_from_spec(spec); spec.loader.exec_module(plugin)

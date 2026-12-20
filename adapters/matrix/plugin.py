@@ -32,5 +32,34 @@ class AgentTeamsMatrixPlugin:
             ],
         )
 
+        # FLAP-DEFECT-20261123: process-level self-healing supervisor.
+        # An object-level supervisor dies with stop() during the boot
+        # reload storm, so supervision is anchored at process level: it
+        # converges the channel to its config-desired state through the
+        # app's own /restart primitive and survives workspace
+        # replacements/reloads until process exit.
+        #
+        # Primary anchor = direct start from register(): this app version
+        # executes plugin startup hooks at server-ready time = BEFORE the
+        # background plugin load, so a hook-only anchor is never executed
+        # (silent failure). register() runs inside the running event loop
+        # during plugin load = immediate task creation. The startup-hook
+        # registration is kept as a fallback for app versions that run
+        # startup hooks after plugin load; start_supervisor() is
+        # idempotent.
+        from .agentteams_matrix import self_heal
+
+        api.register_startup_hook(
+            "agentteams_matrix_self_heal",
+            self_heal.start_supervisor,
+            priority=300,
+        )
+        api.register_shutdown_hook(
+            "agentteams_matrix_self_heal_stop",
+            self_heal.stop_supervisor,
+            priority=300,
+        )
+        self_heal.start_supervisor()
+
 
 plugin = AgentTeamsMatrixPlugin()

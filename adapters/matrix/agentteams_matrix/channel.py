@@ -1197,6 +1197,17 @@ class AgentTeamsMatrixChannel(BaseChannel):
                 "status": "unhealthy",
                 "detail": f"Matrix E2EE maintenance failed {maintenance.consecutive_failures} consecutive passes: {maintenance.last_error}",
             }
+        # FLAP-DEFECT-20261123: the client object can survive a dead sync
+        # loop (terminal state of the boot-time concurrent-reload storm).
+        # Without this check the health endpoint reports "healthy" for a
+        # deaf channel = exactly how the 21h deafness went unnoticed.
+        sync_task = getattr(self, "_sync_task", None)
+        if sync_task is None or sync_task.done():
+            return {
+                "channel": self.channel,
+                "status": "unhealthy",
+                "detail": "Matrix sync loop not running (channel deaf).",
+            }
         return {
             "channel": self.channel,
             "status": "healthy",
@@ -1594,6 +1605,17 @@ class AgentTeamsMatrixChannel(BaseChannel):
             self._task_recovery_loop = asyncio.create_task(self._recover_owned_tasks())
         self._sync_task = (asyncio.create_task(self._managed_sync.run()) if self._managed_sync
                            else self._sync_engine.start())
+        # FLAP-DEFECT-20261123: arm the process-level self-healing
+        # supervisor from the one place guaranteed to run inside a live
+        # event loop on every channel incarnation: start() itself. The
+        # supervisor task is a process singleton (idempotent) that is not
+        # bound to this channel object = it survives stop() and workspace
+        # replacements, keeping the channel converged to its
+        # config-desired state even after the boot reload storm kills
+        # every incarnation.
+        from . import self_heal
+
+        self_heal.start_supervisor()
         logger.info("MatrixChannel: sync loop started component=matrix")
 
     async def stop(self) -> None:

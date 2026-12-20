@@ -1237,6 +1237,20 @@ async def _manager_report_context(ctx: Any) -> bool:
         ctx.extras["completion_task_token"] = _completion_task.set(api_event["main_task_id"])
     if api_event.get("kind") in {"task_assigned", "task_submitted"}:
         task = await asyncio.to_thread(_controller_json, "tasks/" + urllib.parse.quote(api_event["task_id"], safe="") + "/meta")
+        # Coordination generation fields (notifyTxn, assigned_to, project_id)
+        # live in the tasks.metadata_json column; the controller API faithfully
+        # mirrors the DB schema without top-level materialization, so overlay
+        # the JSON object onto the top level before the membership and
+        # generation gates below.
+        _meta_json = task.get("metadata_json") or {}
+        if isinstance(_meta_json, str):
+            try:
+                _meta_json = json.loads(_meta_json)
+            except (TypeError, ValueError):
+                _meta_json = {}
+        if isinstance(_meta_json, dict):
+            for _key, _value in _meta_json.items():
+                task.setdefault(_key, _value)
         if (task.get("project_id", "") != api_event.get("project_id", "")
                 or task.get("main_task_id", "") != api_event.get("main_task_id", "")):
             return True
@@ -1444,6 +1458,13 @@ def _register_coordination_hook(api: Any) -> None:
             if await _manager_report_context(ctx):
                 from agentscope.message import Msg
 
+                # The generation gates above return True without logging; the
+                # event identity is enough to trace which gate fired against
+                # the controller-side Task state.
+                _api_event = _request_meta(ctx.request).get("teamharness_coordination") or {}
+                logging.getLogger(__name__).warning(
+                    "ManagerReport gate-skip: kind=%s task_id=%s delivery_id=%s",
+                    _api_event.get("kind", ""), _api_event.get("task_id", ""), _api_event.get("delivery_id", ""))
                 return HookResult(action=HookAction.SHORT_CIRCUIT, payload=Msg(
                     name="Manager", content=[{"type": "text", "text": getattr(ctx, "extras", {}).get("verified_final_report", "NO_REPLY")}], role="assistant"))
             return HookResult()

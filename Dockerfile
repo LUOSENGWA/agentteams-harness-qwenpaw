@@ -24,6 +24,12 @@ FROM ${AGENTTEAMS_CONTROLLER_IMAGE} AS agentteams-controller
 # ============ Final Image ============
 # Build the public CLI from the same pinned Core as the protocol assets.
 FROM higress-registry.cn-hangzhou.cr.aliyuncs.com/higress/golang:1.26-alpine AS public-cli
+# The pinned base image may still carry Go 1.26.10 with GOTOOLCHAIN=local;
+# the Core go.mod requires go >= 1.26.11 (GO-2026-6859). Let the toolchain
+# fetch the exact patch release from GOPROXY instead of failing with
+# "go.mod requires go >= 1.26.11 (running go 1.26.10)". Mirrors the
+# agentteams-controller Dockerfile builder stage.
+ENV GOPROXY=https://goproxy.cn,direct GOTOOLCHAIN=auto
 WORKDIR /build
 COPY --from=agentteams /agentteams-controller/ ./
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
@@ -209,6 +215,15 @@ COPY scripts/patch-qwenpaw-matrix-cron-final.py /opt/agentteams/scripts/patch-qw
 COPY scripts/patch-qwenpaw-startup-discovery.py /opt/agentteams/scripts/patch-qwenpaw-startup-discovery.py
 COPY scripts/patch-qwenpaw-private-cleanup.py /opt/agentteams/scripts/patch-qwenpaw-private-cleanup.py
 COPY scripts/patch-qwenpaw-prompt-shell.py /opt/agentteams/scripts/patch-qwenpaw-prompt-shell.py
+# AgentTeams ISSUE-6 (user decision 2026-11-21, bakein decision 2026-11-28):
+# L1 (permissionLevel=1/systemAdmin) operators bypass the runtime approval
+# gate.  The patch is baked into the image layer so controller-recreated
+# workers keep it; it only activates when the controller declares
+# QWENPAW_OPERATOR_PERMISSION_LEVEL=1 (L1/systemAdmin), so L2/L3 images are
+# behaviourally unchanged.  Kept in /opt (not /tmp) so the in-place runtime
+# upgrade orchestrator can re-apply it after an S3 package swap, like the
+# other qwenpaw patches above.
+COPY scripts/patch-qwenpaw-l1-approval-gate.py /opt/agentteams/scripts/patch-qwenpaw-l1-approval-gate.py
 # In-place runtime upgrade: two-phase orchestrator + checker CLI, kept next to
 # the patch script so the orchestrator's `$(dirname $0)` resolution finds both
 # the patch (re-applied after an S3 package swap) and the checker.
@@ -220,6 +235,7 @@ RUN /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-startup-d
     /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-matrix-cron-final.py && \
     /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-private-cleanup.py && \
     /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-prompt-shell.py && \
+    /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-l1-approval-gate.py && \
     /opt/venv/qwenpaw/bin/python /tmp/check_driver_policy_reload.py && \
     rm /tmp/check_driver_policy_reload.py
 

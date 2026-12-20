@@ -2117,11 +2117,65 @@ class RuntimeUpdater:
             return
         if self.api_client is None:
             raise RuntimeError("QwenPaw API client is required for Matrix configuration")
+        # FLAP-DEFECT-20261123 Layer-1 (read-compare-skip). An unconditional
+        # put_channel on every reconcile/boot makes the app re-save the
+        # agent config and schedule a zero-downtime agent reload even when
+        # the payload is byte-identical to the live channel state;
+        # concurrent boots then race on the manager generation counter and
+        # the losing incarnation's channel is stopped mid-swap and never
+        # restarted (permanent deafness, incident 2026-11-22). Steady-state
+        # boots must be no-ops, so read the live state first and skip the
+        # PUT when it already equals the desired state.
+        if self._matrix_channel_matches_live(payload):
+            logger.info(
+                "matrix channel already at desired state; skipping put_channel"
+            )
+            return
         self.api_client.put_channel(
             "agentteams_matrix",
             payload,
             secret_fields={"access_token", "password"},
         )
+
+    def _matrix_channel_matches_live(self, payload: Dict[str, Any]) -> bool:
+        """Return True when the live channel config already equals payload.
+
+        Compares exactly the fields _matrix_channel_payload writes (the
+        worker owns only those; app-managed extras such as bot_prefix are
+        intentionally ignored). The app GET endpoint returns access_token
+        in clear text, so the secret round-trips and is part of the
+        comparison (a rotated token must trigger a PUT).
+
+        Any read failure (transport error, non-2xx, unexpected shape)
+        returns False so the legacy apply path runs instead of silently
+        skipping a change that may actually be needed.
+        """
+        try:
+            current = self.api_client.get_channel("agentteams_matrix")
+        except Exception as exc:
+            logger.warning(
+                "matrix channel read-compare failed (%s); applying payload",
+                exc,
+            )
+            return False
+        if not isinstance(current, dict):
+            return False
+        fields = (
+            "enabled",
+            "homeserver",
+            "user_id",
+            "access_token",
+            "password",
+            "encryption",
+            "group_disabled",
+            "dm_disabled",
+            "share_session_in_group",
+            "show_tool_calls",
+            "show_tool_results",
+            "show_thinking",
+            "groups",
+        )
+        return all(current.get(field) == payload.get(field) for field in fields)
 
     def _matrix_channel_payload(self, config: MemberRuntimeConfig) -> Optional[Dict[str, Any]]:
         desired = self._matrix_channel_desired_state(config)
