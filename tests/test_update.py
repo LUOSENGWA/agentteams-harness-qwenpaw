@@ -206,6 +206,20 @@ def test_agent_approval_mode_applies_before_late_apply_failure(tmp_path, monkeyp
     assert api.agent_updates[-1] == ('default', {'approval_level': 'OFF'})
 
 
+def test_agent_approval_mode_applies_when_runtime_config_unchanged(tmp_path, monkeypatch):
+    monkeypatch.delenv('TEAMHARNESS_RUNTIME_CONFIG', raising=False)
+    api = _FakeQwenPawApi()
+    updater = _runtime_updater(_config(tmp_path), api_client=api)
+    config = MemberRuntimeConfig(path=tmp_path / 'runtime.yaml', raw={
+        'member': {'runtimeName': 'worker-a', 'runtime': 'qwenpaw'},
+        'desired': {'approvalMode': 'allow'},
+    })
+    updater.current_config = config
+    result = updater.apply_once(config)
+    assert result.changed is False
+    assert api.agent_updates[-1] == ('default', {'approval_level': 'OFF'})
+
+
 def test_runtime_updater_syncs_and_enables_assigned_skills(tmp_path: Path) -> None:
     config = _config(tmp_path)
     synced = []

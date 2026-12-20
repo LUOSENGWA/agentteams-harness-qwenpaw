@@ -1359,6 +1359,7 @@ class RuntimeUpdater:
         self._applied_inline_config_identity: Optional[str] = None
         self._managed_skill_warnings: List[str] = []
         self._package_skill_warnings: List[str] = []
+        self._approval_checked = False
 
     @property
     def skill_warnings(self) -> List[str]:
@@ -1401,6 +1402,16 @@ class RuntimeUpdater:
             or bool(self.skill_warnings)
         )
         if not changed:
+            if not self._approval_checked:
+                try:
+                    self._apply_approval_mode(config)
+                except Exception as exc:
+                    logger.warning(
+                        "approval mode apply deferred component=update worker=%s error=%s",
+                        self.config.worker_name,
+                        exc,
+                    )
+                self._approval_checked = True
             self._retry_mcp_activations()
             if refreshed:
                 self._managed_skill_warnings = self._apply_managed_skills(refreshed)
@@ -1540,6 +1551,7 @@ class RuntimeUpdater:
                 self.config.worker_name,
                 exc,
             )
+        self._approval_checked = True
 
         applied_package = self._applied_agent_package_dir
         package_mcp_clients = self._package_mcp_clients
