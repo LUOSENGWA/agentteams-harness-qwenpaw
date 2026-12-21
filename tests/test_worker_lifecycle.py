@@ -221,6 +221,38 @@ def test_compare_plugin_versions_orders_release_and_prerelease(tmp_path: Path) -
     assert worker._compare_plugin_versions("not-a-version", "0.3.0") is None
 
 
+def test_bundled_matrix_channel_plugin_outranks_legacy_prerelease(tmp_path: Path) -> None:
+    """The bundled matrix channel is a newer implementation than the legacy
+    0.1.1-beta.1 plugin still installed in some workers; a lower manifest
+    version would make _prepare_builtin_plugin preserve the old plugin."""
+    manifest = json.loads(
+        (Path(__file__).resolve().parents[1] / "adapters" / "matrix" / "plugin.json").read_text(encoding="utf-8")
+    )
+    worker = Worker(_config(tmp_path))
+    assert worker._compare_plugin_versions("0.1.1-beta.1", manifest["version"]) == -1
+
+
+def test_prepare_builtin_plugin_upgrades_legacy_matrix_channel_plugin(tmp_path: Path) -> None:
+    manifest = json.loads(
+        (Path(__file__).resolve().parents[1] / "adapters" / "matrix" / "plugin.json").read_text(encoding="utf-8")
+    )
+    source = _write_builtin_plugin(
+        tmp_path / "image" / "plugins", "agentteams-matrix-channel", "apply_bundled", version=manifest["version"]
+    )
+    config = _config(tmp_path)
+    target = _write_builtin_plugin(
+        config.qwenpaw_working_dir / "plugins",
+        "agentteams-matrix-channel",
+        "apply_legacy",
+        version="0.1.1-beta.1",
+    )
+
+    Worker(config)._prepare_builtin_plugin("agentteams-matrix-channel", source)
+
+    assert json.loads((target / "plugin.json").read_text(encoding="utf-8"))["version"] == manifest["version"]
+    assert "apply_bundled" in (target / "plugin.py").read_text(encoding="utf-8")
+
+
 def test_link_workspace_shared_points_to_canonical_shared(tmp_path: Path) -> None:
     config = _config(tmp_path)
     worker = Worker(config)
