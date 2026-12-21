@@ -501,6 +501,11 @@ async def guarded_tool(owner, turn, call, next_handler, kwargs, *, registration=
             async for item in next_handler(**kwargs):
                 yield item
             return
+        # Local-tool passthrough (opt-in) for native write/edit/patch/shell.
+        if (native_shell or getattr(call, 'name', '') in {'write_file', 'edit_file', 'apply_patch'}) and (__import__('os').environ.get('AGENTTEAMS_LOCAL_TOOLS_PASSTHROUGH') or __import__('os').environ.get('AGENTTEAMS_SHELL_PASSTHROUGH')) == '1':
+            async for item in next_handler(**kwargs):
+                yield item
+            return
         call_id = call.id
         arguments = json.loads(call.input) if isinstance(call.input, str) else call.input
         message = 'event_key' in identity
@@ -538,7 +543,9 @@ async def guarded_tool(owner, turn, call, next_handler, kwargs, *, registration=
                     elif driver_name and native_mcp.get('not_dispatched'):
                         denied_code = 'MCP_NOT_DISPATCHED'
                     denied = denied_code is not None
-                    received_error = (read_only or denied or (driver_name and native_mcp.get('received'))
+                    # A native tool error is a returned outcome (not an unrecoverable conflict).
+                    received_error = (read_only or denied or item.state == 'error'
+                                      or (driver_name and native_mcp.get('received'))
                                       or browser_result.get('received'))
                     if item.state != "success" and not (item.state == "error" and received_error):
                         raise RecoveryConflict("Native tool outcome requires verification")
