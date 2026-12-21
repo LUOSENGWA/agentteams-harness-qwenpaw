@@ -412,3 +412,64 @@ def test_complete_response_is_staged_then_verified_without_replay(tmp_path, monk
         assert claimed["task"]["execution"]["state"] == "active"
         assert len(controller.writes) == before
         assert upload.call_count == 1
+
+
+@pytest.mark.parametrize("handler_name", ["plugin", "shared"])
+def test_output_after_final_result_raises_but_the_confirmed_return_is_staged(handler_name):
+    """SDK protocol violation: extra output after the terminal ToolResponse.
+
+    The process raises exactly as before staging and never finishes the
+    operation, but the confirmed terminal response is already durably
+    staged, so a later claim can settle it instead of leaving the
+    operation fenced forever."""
+    module = load_handler(handler_name)
+    order, staged, finished = [], [], []
+    identity, owner = recording_owner(order, staged, finished)
+
+    async def invoke(**kwargs):
+        order.append("effect")
+        yield ToolResponse(state="success", content=[TextBlock(text="saved")])
+        yield ToolResponse(state="success", content=[TextBlock(text="extra after final")])
+
+    async def scenario():
+        turn = {"identity": identity, "lock": asyncio.Lock()}
+        with pytest.raises(RecoveryConflict, match="after its final"):
+            [item async for item in module.guarded_tool(owner, turn, task_call(), invoke, {})]
+
+    asyncio.run(scenario())
+    assert order == ["begin", "effect", "stage"]
+    assert not finished
+    assert len(staged) == 1 and staged[0]["id"] == "write"
+
+
+def test_output_after_final_result_settles_through_claim_without_replay(tmp_path, monkeypatch):
+    """End-to-end semantics of the accepted boundary on the real recovery
+    journal: the turn is aborted by RecoveryConflict, but the claim settles
+    the staged receipt through the normal finish API without replaying the
+    tool body."""
+    install_task_environment(tmp_path, monkeypatch)
+    identity = task_identity()
+    controller = TaskController(identity)
+    recovery = Recovery(request=controller.request)
+    module = load_handler("plugin")
+    order = []
+
+    async def invoke(**kwargs):
+        order.append("effect")
+        yield ToolResponse(state="success", content=[TextBlock(text="saved")])
+        yield ToolResponse(state="success", content=[TextBlock(text="extra after final")])
+
+    with patch("task_recovery.subprocess.run") as upload:
+        async def scenario():
+            turn = {"identity": identity, "lock": asyncio.Lock()}
+            with pytest.raises(RecoveryConflict, match="after its final"):
+                [item async for item in module.guarded_tool(recovery, turn, task_call(), invoke, {})]
+
+        asyncio.run(scenario())
+        assert order == ["effect"], "the tool body runs exactly once"
+        assert controller.task["execution"]["state"] == "needs_verification"
+        claimed = recovery.claim(controller.snapshot(), controller.snapshot()["tasks"][0])
+        assert claimed["task"]["execution"]["checkpoint"]["operation"]["state"] == "verified"
+        assert claimed["task"]["execution"]["state"] == "active"
+        assert len(controller.writes) == 2, "one begin and one verified return; no tool replay"
+        assert upload.call_count == 1
