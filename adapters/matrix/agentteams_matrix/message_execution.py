@@ -511,6 +511,9 @@ async def guarded_tool(owner, turn, call, next_handler, kwargs, *, registration=
         message = 'event_key' in identity
         begin = owner.message_begin_tools if message else owner.begin_tools
         finish = owner.message_finish_tools if message else owner.finish_tools
+        # A confirmed response is evidence before cleanup can be interrupted.
+        # The finish call below still owns validation and clearing the fence.
+        stage = getattr(owner, 'message_stage_tools' if message else 'stage_tools', None)
         request = {"id": call_id, "name": call.name, "arguments": arguments}
         if driver_name:
             request['pre_effect_error_codes'] = ['DRIVER_POLICY_DENIED', 'MCP_NOT_DISPATCHED']
@@ -520,6 +523,7 @@ async def guarded_tool(owner, turn, call, next_handler, kwargs, *, registration=
             request["read_only"] = True
         operation = await asyncio.to_thread(begin, identity, [request])
         final = None
+        result = None
         driver_receipt = native_driver_receipt(native_shell=native_shell) if driver_name or native_shell else nullcontext({})
         browser_receipt = native_browser_receipt() if native_browser else nullcontext({})
         with driver_receipt as native_mcp, browser_receipt as browser_result:
@@ -550,17 +554,22 @@ async def guarded_tool(owner, turn, call, next_handler, kwargs, *, registration=
                     if item.state != "success" and not (item.state == "error" and received_error):
                         raise RecoveryConflict("Native tool outcome requires verification")
                     final = item
+                    result = {"id": call_id, "content": final.model_dump(mode="json")["content"]}
+                    if final.state == "error":
+                        result["status"] = "error"
+                        if read_only or denied:
+                            result["effect"] = "none"
+                        if denied:
+                            result['error_code'] = denied_code
+                    if stage is not None:
+                        try:
+                            await asyncio.to_thread(stage, identity, operation, [result])
+                        except (OSError, RecoveryUnavailable):
+                            log.warning("QwenPaw could not stage the confirmed native tool return early", exc_info=True)
                 else:
                     yield item
-        if final is None:
+        if final is None or result is None:
             raise RecoveryConflict("Native tool closed without a confirmed result")
-        result = {"id": call_id, "content": final.model_dump(mode="json")["content"]}
-        if final.state == "error":
-            result["status"] = "error"
-            if read_only or denied:
-                result["effect"] = "none"
-            if denied:
-                result['error_code'] = denied_code
         saved = await asyncio.to_thread(finish, identity, operation, [result])
         turn["checkpoint_digest"] = (saved["checkpoint_digest"] if message else
                                       Recovery.digest(saved['execution'].get('checkpoint')))
