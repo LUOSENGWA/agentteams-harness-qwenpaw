@@ -11,7 +11,6 @@ from mcp.types import Tool, ToolAnnotations
 from qwenpaw.drivers.adapters.agentscope_tool import DriverCapabilityTool
 from qwenpaw.drivers.capabilities import DriverCapability, DriverInvocationResult
 from adapter_fixture import HARNESS
-from task_recovery import RecoveryConflict
 from task_operation import begin, result_bytes
 
 spec = importlib.util.spec_from_file_location('driver_denial_module', HARNESS / 'adapters/matrix/agentteams_matrix/message_execution.py')
@@ -53,18 +52,15 @@ def test_mcp_readonly_failure_uses_the_registered_servers_tool_annotations(read_
             yield ToolResponse(state='error', content=[{'type':'text','text':'MCP HTTP 503'}])
         stream = guarded_tool(owner, {'identity': {'task_id':'task'}, 'lock':asyncio.Lock()},
             call, execute, {}, read_only=registered, driver_name='github')
-        if read_only is True:
-            assert len([item async for item in stream]) == 1
-            assert owner.finish_tools.call_args.args[2][0]['effect'] == 'none'
-        else:
-            with pytest.raises(RecoveryConflict, match='requires verification'):
-                [item async for item in stream]
-            owner.finish_tools.assert_not_called()
+        assert len([item async for item in stream]) == 1
+        receipt = owner.finish_tools.call_args.args[2][0]
+        assert receipt['status'] == 'error'
+        assert receipt.get('effect') == ('none' if read_only is True else None)
     asyncio.run(run())
 
 
 @pytest.mark.parametrize('outcome', ['denied', 'server_error', 'transport_error'])
-def test_driver_terminal_origin_preserves_denial_and_server_error(outcome):
+def test_driver_terminal_errors_settle_without_inventing_effect(outcome):
     async def run():
         metadata = {'ok': False, 'type': 'driver_policy_denied', 'driver_id': 'browser', 'operation': 'invoke'}
         result = (DriverInvocationResult(ok=False, error_type='driver_policy_denied', metadata=metadata)
@@ -91,13 +87,12 @@ def test_driver_terminal_origin_preserves_denial_and_server_error(outcome):
             yield ToolResponse(content=chunk.content, state=chunk.state, metadata=chunk.metadata)
         stream = guarded_tool(owner, {'identity': {'task_id': 'task'}, 'lock': asyncio.Lock()},
             call, execute, {}, driver_name=driver)
-        if outcome in {'denied', 'server_error'}:
-            assert len([item async for item in stream]) == 1
-            receipt = owner.finish_tools.call_args.args[2][0]
-            assert receipt['status'] == 'error'
-            assert receipt.get('effect') == ('none' if outcome == 'denied' else None)
+        assert len([item async for item in stream]) == 1
+        receipt = owner.finish_tools.call_args.args[2][0]
+        assert receipt['status'] == 'error'
+        assert receipt.get('effect') == ('none' if outcome == 'denied' else None)
+        if outcome == 'denied':
+            assert receipt.get('error_code') == 'DRIVER_POLICY_DENIED'
         else:
-            with pytest.raises(RecoveryConflict, match='requires verification'):
-                [item async for item in stream]
-            owner.finish_tools.assert_not_called()
+            assert 'error_code' not in receipt
     asyncio.run(run())

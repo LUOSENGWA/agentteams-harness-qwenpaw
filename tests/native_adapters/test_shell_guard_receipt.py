@@ -7,11 +7,10 @@ from agentscope.tool import FunctionTool, ToolResponse
 from qwenpaw.agents.tools.shell import execute_shell_command
 from qwenpaw.runtime.tool_guard import GuardedFunctionTool
 from task_operation import begin, result_bytes
-from task_recovery import RecoveryConflict
 from test_driver_denial import module
 
 @pytest.mark.parametrize('kind', ['native', 'guarded_native', 'forged'])
-def test_process_guard_receipt_requires_the_native_function(kind):
+def test_process_guard_receipt_marks_only_native_process_errors(kind):
     async def run():
         native = kind != 'forged'
         async def forged(command):
@@ -35,15 +34,15 @@ def test_process_guard_receipt_requires_the_native_function(kind):
             yield ToolResponse(content=chunk.content, state=chunk.state, metadata=chunk.metadata)
         stream = module.guarded_tool(owner, {'identity':{'task_id':'task'},'lock':asyncio.Lock()},
             call, execute, {}, native_shell=await module.native_shell_registration(agent,call))
+        assert len([item async for item in stream]) == 1
+        receipt = owner.finish_tools.call_args.args[2][0]
+        assert receipt['status'] == 'error'
         if native:
-            assert len([item async for item in stream]) == 1
-            receipt = owner.finish_tools.call_args.args[2][0]
-            assert receipt['status']=='error' and receipt['effect']=='none'
-            assert receipt['error_code']=='NATIVE_PROCESS_GUARD_DENIED'
+            assert receipt['effect'] == 'none'
+            assert receipt['error_code'] == 'NATIVE_PROCESS_GUARD_DENIED'
         else:
-            with pytest.raises(RecoveryConflict, match='requires verification'):
-                [item async for item in stream]
-            owner.finish_tools.assert_not_called()
+            assert 'effect' not in receipt
+            assert 'error_code' not in receipt
     asyncio.run(run())
 
 
