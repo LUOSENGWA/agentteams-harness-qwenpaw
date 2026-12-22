@@ -3161,15 +3161,20 @@ class AgentTeamsMatrixChannel(BaseChannel):
         assignment = control_meta.get("teamharness_coordination", {}) if isinstance(control_meta, dict) else {}
         assistant_control = isinstance(assignment, dict) and assignment.get("kind") in {"assistant_digest", "task_persist"}
         verified_control = None
-        if (self._task_execution or assistant_control) and "org.agentteams.coordination" in content:
+        canonical_text = None
+        if "org.agentteams.coordination" in content:
             from task_coordination import notification, IgnoredNotification
             try:
                 canonical = await asyncio.to_thread(notification, content, room.room_id, event.sender, self._user_id, event_id=event.event_id)
             except IgnoredNotification:
                 return
-            if assistant_control:
+            if canonical is not None:
+                # Compact Matrix wire (no control.input) is verified against the
+                # Controller receipt; use the receipt's canonical input/meta so
+                # large handoff specs stay under the 65,535-byte PDU limit.
                 verified_control = {"session_id": canonical["session_id"], "channel_meta": canonical["meta"],
                     "input": [{"content": [{"text": canonical["text"]}]}]}
+                canonical_text = canonical["text"]
             if self._task_execution and canonical["meta"]["teamharness_coordination"]["kind"] == "task_assigned":
                 if prepare:
                     return await prepare(room.room_id, event, "task_notification",
@@ -3179,7 +3184,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
                         task_id=canonical["meta"]["teamharness_coordination"]["task_id"])
                 await self._task_execution.recover(canonical["meta"]["teamharness_coordination"]["task_id"], event, source_room=room.room_id, source_text=canonical["text"])
                 return
-        if assistant_control:
+        if verified_control is not None:
             control = verified_control
         control_meta = control.get("channel_meta", {}) if isinstance(control, dict) else {}
         if control is not None:
@@ -3240,6 +3245,10 @@ class AgentTeamsMatrixChannel(BaseChannel):
             preview = "\n".join(full_text.splitlines()[:5])
             if preview and text.startswith(preview):
                 text = full_text
+        if canonical_text is not None:
+            # Verify-then-use: the Matrix body is only a projection; the
+            # authenticated receipt input is the model-visible prompt.
+            text = canonical_text
 
         # Use Matrix API to reliably detect DM rooms
         # (nio's room.users is unreliable after token restore)
