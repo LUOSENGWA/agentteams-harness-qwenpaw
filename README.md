@@ -110,6 +110,19 @@ the image is refreshed from the image while keeping the image marker. The
 installed plugin lives under the worker home's `.qwenpaw/plugins/`, which is
 part of the object-storage sync and therefore survives container recreation.
 
+For offline or local upgrades, this repository owns the plugin ZIP install
+entry: `scripts/install-plugin-zip.py` validates a local ZIP (single
+`plugin.json` id/version, optional sha256, traversal/tarball rejection),
+applies the module-to-plugin ID mapping and ZIP naming rules, and installs
+through QwenPaw's own CLI (`qwenpaw plugin install --force`) or upload API
+(`POST /api/plugins/upload?force=true`), with an optional TeamHarness reload.
+It replaces the Controller-side `source: "local"` +
+`AGENTTEAMS_PLUGIN_ARTIFACT_DIR` flow from AgentTeams PR #1879: no Controller
+artifact directory or request field is required, and Core keeps authorization,
+target selection and team-wide orchestration. See
+[the local plugin install guide](docs/local-plugin-install.md); the Make target
+is `make install-local-plugin ARGS="--zip ... --api-base ..."`.
+
 Matrix key maintenance retains its failure counter for the lifetime of each
 client. Five consecutive failures make channel health unhealthy; a successful
 pass restores healthy status without stopping recovery.

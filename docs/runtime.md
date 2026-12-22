@@ -197,6 +197,51 @@ adapter paths, ZIP layout or QwenPaw CLI flags. See
 - Keep the sanitizer adapter-private. TeamHarness base plugin does not define
   runtime-neutral top-level hooks.
 
+## Offline / Local Plugin Install
+
+The offline plugin install path lives in this Harness repository, not in
+AgentTeams Core. `scripts/install-plugin-zip.py` accepts a local QwenPaw plugin
+ZIP (or a module release directory) and owns the rules that previously lived in
+AgentTeams PR #1879:
+
+- module-key to QwenPaw plugin-id mapping (for example
+  `qwenpaw-qwencode-bridge` -> `qwen-code-bridge`,
+  `agentteams-matrix` -> `agentteams-matrix-channel`, `teamharness` ->
+  `teamharness`), with `--plugin-id` override;
+- ZIP naming rules (`<module>-qwenpaw-<version>.zip` default, Millforge
+  `<module>-<version>.zip` / `<pluginId>-<version>.zip`, explicit
+  `--artifact`);
+- single `plugin.json` id/version validation, optional sha256, 64 MiB/entry
+  limits, and rejection of tarballs, path traversal, absolute paths, symlinks,
+  encrypted entries and duplicate entries;
+- installation through `qwenpaw plugin install <extracted-dir> --force`
+  (offline or on the Worker host) or `POST /api/plugins/upload?force=true`
+  (running Worker), with optional `--verify-api` and TeamHarness reload
+  (`/api/teamharness/sync`).
+
+The ZIP only needs to be readable on the machine running the script: the upload
+API streams it from the operator host to one selected Worker, while the CLI
+transport runs on the Worker host/container and reads a path or
+`--artifact-dir` there. There is no Controller-wide artifact directory and no
+Controller setting or request field for QwenPaw; if operators cannot reach
+individual Workers, each Worker host needs its own delivery path (a shared
+read-only mount or reachable API), and team-wide orchestration stays in Core.
+The script installs one target per invocation and does not fan out.
+
+A CLI or API install writes the plugin to the worker home's
+`.qwenpaw/plugins/<plugin-id>`, which is restored from object storage before
+QwenPaw starts. Version-aware baseline sync preserves a newer installed version
+over the image copy on restart/runtime-config reapply; bump the plugin version
+for durable upgrades and note that same-version content changes may be
+refreshed from the image. The install itself is verified against the persisted
+`plugin.json` (CLI always; API when a local working dir is supplied), and an
+optional reload failure exits `3` after a successful install.
+
+See [the local plugin install guide](local-plugin-install.md) for operator
+commands, exit codes, the ZIP-accessibility matrix and limitations.
+This entry replaces AgentTeams PR #1879's Controller `source: "local"` +
+`AGENTTEAMS_PLUGIN_ARTIFACT_DIR` path.
+
 ## Image Integration Tests
 
 The image integration tests live under `tests/integration/`. They use a

@@ -8,7 +8,7 @@ BUILD_ARGS = --build-context shared=$(AT_SOURCE)/shared/lib --build-context agen
 export AGENTTEAMS_CORE_SOURCE := $(abspath $(AT_SOURCE))
 export PYTHONPATH := $(CURDIR)/src:$(CURDIR)/adapters/matrix:$(PYTHONPATH)
 
-.PHONY: prepare package-plugin install-plugin build push test smoke
+.PHONY: prepare package-plugin install-plugin build push test smoke install-local-plugin local-plugin-api-smoke
 prepare:
 	bash scripts/prepare-deps.sh
 
@@ -44,6 +44,18 @@ smoke:
 	docker run --rm --network none -v "$(CURDIR)/tests/native_managed_model_smoke.py:/tmp/native_managed_model_smoke.py:ro" --entrypoint /opt/venv/qwenpaw/bin/python $(IMAGE):$(VERSION) /tmp/native_managed_model_smoke.py
 	docker run --rm --network none -e PYTHONPATH=/opt/agentteams/scripts/lib -v "$(CURDIR)/tests/native_mcp_session_smoke.py:/tmp/native_mcp_session_smoke.py:ro" --entrypoint /opt/venv/qwenpaw/bin/python $(IMAGE):$(VERSION) /tmp/native_mcp_session_smoke.py
 	docker run --rm --entrypoint sh $(IMAGE):$(VERSION) -ec 'for helper in safe-extract-worker-skill.py push-worker-skills.sh; do test -r "/opt/agentteams/agent/skills/worker-management/scripts/$$helper"; done'
+	docker run --rm --network none -e INSTALL_PLUGIN_ZIP_SCRIPT=/tmp/install-plugin-zip.py -v "$(CURDIR)/scripts/install-plugin-zip.py:/tmp/install-plugin-zip.py:ro" -v "$(CURDIR)/tests/native_local_plugin_install_smoke.py:/tmp/native_local_plugin_install_smoke.py:ro" --entrypoint /opt/venv/qwenpaw/bin/python $(IMAGE):$(VERSION) /tmp/native_local_plugin_install_smoke.py
+
+# Offline/local plugin ZIP install. Pass CLI arguments through ARGS, for example:
+#   make install-local-plugin ARGS="--zip /path/plugin.zip --api-base http://127.0.0.1:8088"
+#   make install-local-plugin ARGS="--artifact-dir /releases --module qwenpaw-qwencode-bridge --version 0.4.0 --cli --worker-home /root/manager-workspace"
+install-local-plugin:
+	python3 scripts/install-plugin-zip.py $(ARGS)
+
+# Opt-in real QwenPaw upload-API + process-restart smoke (starts QwenPaw on
+# loopback inside the image; slower than the default smoke target).
+local-plugin-api-smoke:
+	docker run --rm --network none -e INSTALL_PLUGIN_ZIP_SCRIPT=/tmp/install-plugin-zip.py -v "$(CURDIR)/scripts/install-plugin-zip.py:/tmp/install-plugin-zip.py:ro" -v "$(CURDIR)/tests/native_local_plugin_install_api_smoke.py:/tmp/native_local_plugin_install_api_smoke.py:ro" --entrypoint /opt/venv/qwenpaw/bin/python $(IMAGE):$(VERSION) /tmp/native_local_plugin_install_api_smoke.py
 
 assistant-protocol-smoke:
 	docker run --rm --network none -e AT_SOURCE=/at -v "$(abspath $(AT_SOURCE)):/at:ro" -v "$(CURDIR):/harness:ro" --entrypoint /opt/venv/qwenpaw/bin/python $(IMAGE):$(VERSION) /harness/tests/native_assistant_smoke.py
