@@ -388,8 +388,13 @@ def test_invalid_builtin_browser_arguments_are_rejected_before_journaling(monkey
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize('source', ['returned', 'different-request', 'delegated-error', 'no-receipt'])
-def test_browser_error_is_terminal_without_requiring_native_receipt(monkeypatch, source):
+@pytest.mark.parametrize(('source','settled'), [
+    ('returned', True),
+    ('different-request', False),
+    ('delegated-error', False),
+    ('no-receipt', False),
+])
+def test_browser_error_requires_a_matching_terminal_native_receipt(monkeypatch, source, settled):
     from qwenpaw.agents.tools.browser import browser
     from qwenpaw.governance import PolicyGuardedTool
     from qwenpaw.browser.execution.subprocess_plane import LinkServer
@@ -431,10 +436,16 @@ def test_browser_error_is_terminal_without_requiring_native_receipt(monkeypatch,
         yield ToolResponse(state='error', content=[TextBlock(text='[API_MISUSE] NameError')])
 
     async def scenario():
-        result, = [item async for item in hook.on_acting(agent, {'tool_call':call}, native)]
-        assert result.state == 'error'
-        assert len(receipts) == 1 and receipts[0]['status'] == 'error'
-        assert 'effect' not in receipts[0]
+        if settled:
+            result, = [item async for item in hook.on_acting(agent, {'tool_call':call}, native)]
+            assert result.state == 'error'
+            assert len(receipts) == 1 and receipts[0]['status'] == 'error'
+            assert 'effect' not in receipts[0]
+        else:
+            with pytest.raises(RecoveryConflict, match='requires verification'):
+                async for _ in hook.on_acting(agent, {'tool_call':call}, native):
+                    pass
+            assert not receipts
 
     asyncio.run(scenario())
 
