@@ -128,6 +128,14 @@ from core.transport import (  # noqa: E402
     build_client,
 )
 
+async def _private_admission(is_dm, room, agent, sender):
+    # Standalone channel loaders have no package or managed Matrix config.
+    if not is_dm or not os.getenv("TEAMHARNESS_RUNTIME_CONFIG"):
+        return "ordinary"
+    from agentteams_matrix.assistant_topics import admission
+    return await admission(room, agent, sender)
+
+
 logger = logging.getLogger("qwenpaw.channels.matrix")
 
 # #1334: masked replacement sent to the room on non-cancellation consume
@@ -1035,6 +1043,8 @@ class AgentTeamsMatrixChannel(BaseChannel):
 
             async def deliver() -> None:
                 async with lock:
+                    if control and control.retired:
+                        return
                     # Workspace.start() starts channels before the SDK binds
                     # the manager. A reload candidate must use the committed
                     # workspace rather than retain its old execution context.
@@ -2663,6 +2673,9 @@ class AgentTeamsMatrixChannel(BaseChannel):
         # Use Matrix API for reliable DM detection (room.users unreliable
         # after token restore)
         is_dm = await self._is_dm_room(room_id, sender_id, room)
+        private = await _private_admission(is_dm, room_id, self._user_id, sender_id)
+        if private == "deny":
+            return
 
         if self._is_channel_disabled(sender_id, room_id, is_dm):
             return
@@ -3226,6 +3239,9 @@ class AgentTeamsMatrixChannel(BaseChannel):
         # Use Matrix API to reliably detect DM rooms
         # (nio's room.users is unreliable after token restore)
         is_dm = await self._is_dm_room(room_id, sender_id, room)
+        private = await _private_admission(is_dm, room_id, self._user_id, sender_id)
+        if private == "deny":
+            return
 
         logger.info(
             "_on_room_event: sender=%s room=%s body=%r is_dm=%s",
@@ -3401,6 +3417,9 @@ class AgentTeamsMatrixChannel(BaseChannel):
         is_slash_cmd = command_text.startswith("/")
         if control is not None:
             content_parts = [TextContent(type=ContentType.TEXT, text=control["input"][0]["content"][0]["text"])]
+        elif private == "manager" and not is_slash_cmd:
+            from agentteams_matrix.assistant_topics import MANAGER_CONTEXT
+            content_parts.insert(0, TextContent(type=ContentType.TEXT, text=MANAGER_CONTEXT))
         elif not is_dm and not is_slash_cmd:
             # Prefix sender identity so the LLM can distinguish participants
             sender_name = self._get_display_name(room, sender_id)
@@ -3506,6 +3525,9 @@ class AgentTeamsMatrixChannel(BaseChannel):
         # Use Matrix API for reliable DM detection (room.users unreliable
         # after token restore)
         is_dm = await self._is_dm_room(room_id, sender_id, room)
+        private = await _private_admission(is_dm, room_id, self._user_id, sender_id)
+        if private == "deny":
+            return
 
         if self._is_channel_disabled(sender_id, room_id, is_dm):
             return
