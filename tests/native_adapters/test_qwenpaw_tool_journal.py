@@ -40,6 +40,7 @@ def middleware(ctx):
 @pytest.mark.parametrize('outcome', ['success', 'timeout', 'late_timeout', 'error'])
 def test_task_owned_tool_checkpoints_before_effect_and_after_complete_stream(outcome):
     order = []
+    receipts = []
     identity = dict(task_id='T', team_id='team', generation=2, process_id='p', instance_id='i')
     call = ToolCallBlock(id='write', name='write_file', input='{"path":"output.txt"}')
     def begin(actual, calls):
@@ -49,6 +50,7 @@ def test_task_owned_tool_checkpoints_before_effect_and_after_complete_stream(out
     def finish(actual, operation, results):
         assert actual == identity and operation == 'op' and results[0]['id'] == 'write'
         order.append('verified')
+        receipts.extend(results)
         return {'execution': {'checkpoint': {'version': 2}}}
     recovery = SimpleNamespace(begin_tools=begin, finish_tools=finish)
     def verify(actual):
@@ -68,11 +70,15 @@ def test_task_owned_tool_checkpoints_before_effect_and_after_complete_stream(out
     agent = SimpleNamespace(_acting_middlewares=[middleware(ctx)], _acting_impl=invoke,
                             toolkit=SimpleNamespace(get_tool=AsyncMock(return_value=None)))
     async def scenario():
-        if outcome == 'success':
+        if outcome in {'success', 'error'}:
             results = [item async for item in Agent._acting(agent, call)]
             assert len(results) == 1
             assert ctx.extras['agentteams_task_tool_turn']['checkpoint_digest'] == Recovery.digest({'version': 2})
             assert order == ['owned', 'started', 'effect', 'verified']
+            if outcome == 'error':
+                assert receipts[0]['status'] == 'error' and 'effect' not in receipts[0]
+            else:
+                assert 'status' not in receipts[0]
         else:
             with pytest.raises(TimeoutError if 'timeout' in outcome else RecoveryConflict):
                 async for _ in Agent._acting(agent, call):
@@ -82,7 +88,7 @@ def test_task_owned_tool_checkpoints_before_effect_and_after_complete_stream(out
 
 
 @pytest.mark.parametrize('registered_builtin', [True, False])
-def test_missing_file_response_settles_only_the_registered_native_reader(tmp_path, registered_builtin):
+def test_missing_file_error_settles_for_registered_and_unregistered_reader(tmp_path, registered_builtin):
     pytest.importorskip('qwenpaw')
     from qwenpaw.agents.tools.file_io import read_file
     from qwenpaw.governance import PolicyGuardedTool
@@ -126,10 +132,10 @@ def test_missing_file_response_settles_only_the_registered_native_reader(tmp_pat
             assert begin[0]['read_only'] is True
             assert finish[0]['effect'] == 'none' and finish[0]['status'] == 'error'
         else:
-            with pytest.raises(RecoveryConflict, match='verification'):
-                await collect()
+            response, = await collect()
+            assert response.state == 'error'
             assert 'read_only' not in begin[0]
-            assert not finish
+            assert finish[0]['status'] == 'error' and 'effect' not in finish[0]
 
     asyncio.run(scenario())
 
