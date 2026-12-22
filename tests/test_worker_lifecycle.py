@@ -124,11 +124,11 @@ def _builtin_plugin_digest(plugin_dir: Path) -> str:
     return digest.hexdigest()
 
 
-def _write_builtin_plugin(root: Path, plugin_id: str, apply_name: str) -> Path:
+def _write_builtin_plugin(root: Path, plugin_id: str, apply_name: str, version: str = "1.0.0") -> Path:
     plugin_dir = root / plugin_id
     plugin_dir.mkdir(parents=True)
     (plugin_dir / "plugin.json").write_text(
-        json.dumps({"id": plugin_id, "name": plugin_id.title(), "version": "1.0.0"}) + "\n",
+        json.dumps({"id": plugin_id, "name": plugin_id.title(), "version": version}) + "\n",
         encoding="utf-8",
     )
     (plugin_dir / "plugin.py").write_text(
@@ -143,6 +143,160 @@ def _write_builtin_plugin(root: Path, plugin_id: str, apply_name: str) -> Path:
         encoding="utf-8",
     )
     return plugin_dir
+
+
+@pytest.mark.parametrize(("plugin_id", "required"), [
+    ("teamharness", "teamharness/mcp/server.py"),
+    ("workerflow", "workerflow/mcp/server.py"),
+    ("agentteams-matrix-channel", "agentteams_matrix/channel.py"),
+    ("qwen-code-bridge", "qwen_code_bridge/router.py"),
+])
+def test_newer_plugin_needs_runtime_files(tmp_path: Path, plugin_id: str, required: str) -> None:
+    worker = Worker(_config(tmp_path))
+    source = _write_builtin_plugin(tmp_path / "image", plugin_id, "bundled")
+    target = _write_builtin_plugin(worker.config.qwenpaw_working_dir / "plugins", plugin_id, "uploaded", "2.0")
+    for root in (source, target):
+        (root / required).parent.mkdir(parents=True)
+        (root / required).write_text("# runtime entry")
+    (target / BUILTIN_QWENPAW_PLUGIN_MARKER).unlink()
+    worker._prepare_builtin_plugin(plugin_id, source)
+    assert worker._plugin_manifest_version(target) == "2.0"
+    (target / required).unlink()
+    worker._prepare_builtin_plugin(plugin_id, source)
+    assert (target / required).is_file()
+    assert worker._plugin_manifest_version(target) == "1.0.0"
+
+
+@pytest.mark.parametrize("missing", ["AGENTS.md", "HEARTBEAT.md", None])
+def test_manager_recovers_missing_prompts_in_newer_plugin(tmp_path: Path, monkeypatch, missing) -> None:
+    builtin = tmp_path / "image"
+    monkeypatch.setenv("AGENTTEAMS_WORKER_HOME", str(tmp_path / "manager"))
+    monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "manager")
+    monkeypatch.setenv("AGENTTEAMS_WORKER_ROLE", "manager")
+    monkeypatch.setenv("AGENTTEAMS_BUILTIN_QWENPAW_PLUGINS_DIR", str(builtin))
+    worker = Worker(_config(tmp_path))
+    worker.config.default_workspace_dir.mkdir(parents=True, exist_ok=True)
+    _write_builtin_plugin(builtin, "agentteams-matrix-channel", "matrix")
+    source = _write_builtin_plugin(builtin, "teamharness", "bundled")
+    target = _write_builtin_plugin(worker.config.qwenpaw_working_dir / "plugins", "teamharness", "uploaded", "2.0")
+    for root, content in ((source, "bundled"), (target, "uploaded")):
+        role = root / "teamharness/prompts/manager"
+        role.mkdir(parents=True)
+        for name in ("AGENTS.md", "HEARTBEAT.md"):
+            if root == source or name != missing:
+                (role / name).write_text(content)
+    worker._prepare_default_plugins()
+    expected = "bundled" if missing else "uploaded"
+    for name in ("MANAGER.md", "HEARTBEAT.md"):
+        assert (worker.config.default_workspace_dir / name).read_text() == expected
+
+
+def test_prepare_builtin_plugin_preserves_newer_installed_plugin(tmp_path: Path) -> None:
+    source = _write_builtin_plugin(tmp_path / "image" / "plugins", "qwen-code-bridge", "apply_bundled", version="0.3.0")
+    config = _config(tmp_path)
+    target = _write_builtin_plugin(
+        config.qwenpaw_working_dir / "plugins",
+        "qwen-code-bridge",
+        "apply_uploaded",
+        version="0.4.0",
+    )
+    # QwenPaw's zip install replaces the directory, so the image marker is gone.
+    (target / BUILTIN_QWENPAW_PLUGIN_MARKER).unlink()
+    (target / "plugin.py").write_text("def apply_uploaded():\n    return '0.4.0'\n", encoding="utf-8")
+
+    Worker(config)._prepare_builtin_plugin("qwen-code-bridge", source)
+
+    assert json.loads((target / "plugin.json").read_text(encoding="utf-8"))["version"] == "0.4.0"
+    assert "0.4.0" in (target / "plugin.py").read_text(encoding="utf-8")
+    assert not (target / BUILTIN_QWENPAW_PLUGIN_MARKER).exists()
+
+
+def test_prepare_builtin_plugin_upgrades_older_installed_plugin(tmp_path: Path) -> None:
+    source = _write_builtin_plugin(tmp_path / "image" / "plugins", "qwen-code-bridge", "apply_bundled", version="0.5.0")
+    config = _config(tmp_path)
+    target = _write_builtin_plugin(
+        config.qwenpaw_working_dir / "plugins",
+        "qwen-code-bridge",
+        "apply_old",
+        version="0.4.0",
+    )
+
+    Worker(config)._prepare_builtin_plugin("qwen-code-bridge", source)
+
+    assert json.loads((target / "plugin.json").read_text(encoding="utf-8"))["version"] == "0.5.0"
+    assert "apply_bundled" in (target / "plugin.py").read_text(encoding="utf-8")
+    assert (target / BUILTIN_QWENPAW_PLUGIN_MARKER).read_text(encoding="utf-8").strip() == (
+        source / BUILTIN_QWENPAW_PLUGIN_MARKER
+    ).read_text(encoding="utf-8").strip()
+
+
+def test_prepare_builtin_plugin_refreshes_same_version_image_bundle(tmp_path: Path) -> None:
+    source = _write_builtin_plugin(tmp_path / "image" / "plugins", "qwen-code-bridge", "apply_image", version="1.0.0")
+    (source / "assets" / "builtin.txt").write_text("image build\n", encoding="utf-8")
+    (source / BUILTIN_QWENPAW_PLUGIN_MARKER).write_text(
+        _builtin_plugin_digest(source) + "\n",
+        encoding="utf-8",
+    )
+    config = _config(tmp_path)
+    target = _write_builtin_plugin(
+        config.qwenpaw_working_dir / "plugins",
+        "qwen-code-bridge",
+        "apply_old",
+        version="1.0.0",
+    )
+    # No marker: e.g. the S3 restore lost the deletion that a zip install made.
+    (target / BUILTIN_QWENPAW_PLUGIN_MARKER).unlink()
+
+    Worker(config)._prepare_builtin_plugin("qwen-code-bridge", source)
+
+    assert "apply_image" in (target / "plugin.py").read_text(encoding="utf-8")
+    assert (target / "assets" / "builtin.txt").read_text(encoding="utf-8") == "image build\n"
+    assert (target / BUILTIN_QWENPAW_PLUGIN_MARKER).read_text(encoding="utf-8").strip() == (
+        source / BUILTIN_QWENPAW_PLUGIN_MARKER
+    ).read_text(encoding="utf-8").strip()
+
+
+def test_compare_plugin_versions_orders_release_and_prerelease(tmp_path: Path) -> None:
+    worker = Worker(_config(tmp_path))
+
+    assert worker._compare_plugin_versions("0.4.0", "0.3.0") == 1
+    assert worker._compare_plugin_versions("0.3.0", "0.4.0") == -1
+    assert worker._compare_plugin_versions("0.3.0", "0.3.0") == 0
+    assert worker._compare_plugin_versions("0.4.0-rc1", "0.4.0") == -1
+    assert worker._compare_plugin_versions("", "0.3.0") is None
+    assert worker._compare_plugin_versions("not-a-version", "0.3.0") is None
+
+
+def test_bundled_matrix_channel_plugin_outranks_legacy_prerelease(tmp_path: Path) -> None:
+    """The bundled matrix channel is a newer implementation than the legacy
+    0.1.1-beta.1 plugin still installed in some workers; a lower manifest
+    version would make _prepare_builtin_plugin preserve the old plugin."""
+    manifest = json.loads(
+        (Path(__file__).resolve().parents[1] / "adapters" / "matrix" / "plugin.json").read_text(encoding="utf-8")
+    )
+    worker = Worker(_config(tmp_path))
+    assert worker._compare_plugin_versions("0.1.1-beta.1", manifest["version"]) == -1
+
+
+def test_prepare_builtin_plugin_upgrades_legacy_matrix_channel_plugin(tmp_path: Path) -> None:
+    manifest = json.loads(
+        (Path(__file__).resolve().parents[1] / "adapters" / "matrix" / "plugin.json").read_text(encoding="utf-8")
+    )
+    source = _write_builtin_plugin(
+        tmp_path / "image" / "plugins", "agentteams-matrix-channel", "apply_bundled", version=manifest["version"]
+    )
+    config = _config(tmp_path)
+    target = _write_builtin_plugin(
+        config.qwenpaw_working_dir / "plugins",
+        "agentteams-matrix-channel",
+        "apply_legacy",
+        version="0.1.1-beta.1",
+    )
+
+    Worker(config)._prepare_builtin_plugin("agentteams-matrix-channel", source)
+
+    assert json.loads((target / "plugin.json").read_text(encoding="utf-8"))["version"] == manifest["version"]
+    assert "apply_bundled" in (target / "plugin.py").read_text(encoding="utf-8")
 
 
 def test_link_workspace_shared_points_to_canonical_shared(tmp_path: Path) -> None:
