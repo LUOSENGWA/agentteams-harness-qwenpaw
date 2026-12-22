@@ -1,7 +1,7 @@
 {
   "id": "agentteams-matrix-channel",
   "name": "AgentTeams Matrix Channel",
-  "version": "0.1.2",
+  "version": "0.1.0",
   "type": "channel",
   "description": "AgentTeams-owned Matrix transport for managed workers.",
   "author": "AgentTeams",
