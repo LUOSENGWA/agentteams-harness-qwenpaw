@@ -145,6 +145,52 @@ def _write_builtin_plugin(root: Path, plugin_id: str, apply_name: str, version: 
     return plugin_dir
 
 
+@pytest.mark.parametrize(("plugin_id", "required"), [
+    ("teamharness", "teamharness/mcp/server.py"),
+    ("workerflow", "workerflow/mcp/server.py"),
+    ("agentteams-matrix-channel", "agentteams_matrix/channel.py"),
+    ("qwen-code-bridge", "qwen_code_bridge/router.py"),
+])
+def test_newer_plugin_needs_runtime_files(tmp_path: Path, plugin_id: str, required: str) -> None:
+    worker = Worker(_config(tmp_path))
+    source = _write_builtin_plugin(tmp_path / "image", plugin_id, "bundled")
+    target = _write_builtin_plugin(worker.config.qwenpaw_working_dir / "plugins", plugin_id, "uploaded", "2.0")
+    for root in (source, target):
+        (root / required).parent.mkdir(parents=True)
+        (root / required).write_text("# runtime entry")
+    (target / BUILTIN_QWENPAW_PLUGIN_MARKER).unlink()
+    worker._prepare_builtin_plugin(plugin_id, source)
+    assert worker._plugin_manifest_version(target) == "2.0"
+    (target / required).unlink()
+    worker._prepare_builtin_plugin(plugin_id, source)
+    assert (target / required).is_file()
+    assert worker._plugin_manifest_version(target) == "1.0.0"
+
+
+@pytest.mark.parametrize("missing", ["AGENTS.md", "HEARTBEAT.md", None])
+def test_manager_recovers_missing_prompts_in_newer_plugin(tmp_path: Path, monkeypatch, missing) -> None:
+    builtin = tmp_path / "image"
+    monkeypatch.setenv("AGENTTEAMS_WORKER_HOME", str(tmp_path / "manager"))
+    monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "manager")
+    monkeypatch.setenv("AGENTTEAMS_WORKER_ROLE", "manager")
+    monkeypatch.setenv("AGENTTEAMS_BUILTIN_QWENPAW_PLUGINS_DIR", str(builtin))
+    worker = Worker(_config(tmp_path))
+    worker.config.default_workspace_dir.mkdir(parents=True, exist_ok=True)
+    _write_builtin_plugin(builtin, "agentteams-matrix-channel", "matrix")
+    source = _write_builtin_plugin(builtin, "teamharness", "bundled")
+    target = _write_builtin_plugin(worker.config.qwenpaw_working_dir / "plugins", "teamharness", "uploaded", "2.0")
+    for root, content in ((source, "bundled"), (target, "uploaded")):
+        role = root / "teamharness/prompts/manager"
+        role.mkdir(parents=True)
+        for name in ("AGENTS.md", "HEARTBEAT.md"):
+            if root == source or name != missing:
+                (role / name).write_text(content)
+    worker._prepare_default_plugins()
+    expected = "bundled" if missing else "uploaded"
+    for name in ("MANAGER.md", "HEARTBEAT.md"):
+        assert (worker.config.default_workspace_dir / name).read_text() == expected
+
+
 def test_prepare_builtin_plugin_preserves_newer_installed_plugin(tmp_path: Path) -> None:
     source = _write_builtin_plugin(tmp_path / "image" / "plugins", "qwen-code-bridge", "apply_bundled", version="0.3.0")
     config = _config(tmp_path)

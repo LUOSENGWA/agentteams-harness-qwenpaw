@@ -849,19 +849,38 @@ class Worker:
         installed_version = self._plugin_manifest_version(target_dir)
         if self._builtin_plugin_current(source_dir, target_dir):
             return "unchanged", installed_version, bundled_version
-        if not self._installed_plugin_complete(target_dir):
-            return "copied", installed_version, bundled_version
         comparison = self._compare_plugin_versions(installed_version, bundled_version)
-        if comparison is not None and comparison > 0:
+        if comparison is not None and comparison > 0 and self._installed_plugin_complete(source_dir, target_dir):
             return "preserved", installed_version, bundled_version
         return "copied", installed_version, bundled_version
 
-    def _installed_plugin_complete(self, plugin_dir: Path) -> bool:
-        return (
-            plugin_dir.is_dir()
-            and not plugin_dir.is_symlink()
-            and (plugin_dir / "plugin.json").is_file()
-            and (plugin_dir / "plugin.py").is_file()
+    def _installed_plugin_complete(self, source_dir: Path, plugin_dir: Path) -> bool:
+        if plugin_dir.is_symlink() or not (plugin_dir / "plugin.py").is_file():
+            return False
+        # A partial restore can leave the manifest and loader intact. Check
+        # runtime entry points the image can repair, not its whole file tree.
+        required = {
+            "teamharness": ("teamharness/mcp/server.py",),
+            "workerflow": ("workerflow/mcp/server.py",),
+            "agentteams-matrix-channel": (
+                "agentteams_matrix/channel.py",
+                "agentteams_matrix/chat_context.py",
+                "agentteams_matrix/session_receipts.py",
+            ),
+            "qwen-code-bridge": (
+                "qwen_code_bridge/router.py",
+                "qwen_code_bridge/middleware.py",
+                "qwen_code_bridge/state.py",
+            ),
+        }.get(plugin_dir.name, ())
+        if plugin_dir.name == "teamharness" and self.config.agent_role == "manager":
+            required += ("teamharness/prompts/manager/AGENTS.md",)
+            if not (self.config.default_workspace_dir / "HEARTBEAT.md").exists():
+                required += ("teamharness/prompts/manager/HEARTBEAT.md",)
+        return all(
+            (plugin_dir / path).is_file()
+            for path in required
+            if (source_dir / path).is_file()
         )
 
     def _plugin_manifest_version(self, plugin_dir: Path) -> str:
