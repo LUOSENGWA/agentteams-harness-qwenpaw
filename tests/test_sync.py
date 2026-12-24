@@ -64,10 +64,8 @@ def test_mirror_all_restores_worker_and_shared_storage(tmp_path: Path, monkeypat
             "--exclude", ".qwenpaw/workspaces/**/*-wal",
             "--exclude", ".qwenpaw/workspaces/**/*-shm",
             "--exclude", ".qwenpaw/workspaces/**/*-journal",
-            "--exclude", ".qwenpaw.secret/**",
             "--exclude", ".qwenpaw/matrix_auth_state.json",
             "--exclude", ".qwenpaw/matrix_sync_token",
-            "--exclude", ".qwenpaw/workspaces/**/credentials.yaml",
         ),
         (
             "mirror",
@@ -359,7 +357,10 @@ def test_push_directories_mirrors_migration_roots(tmp_path: Path, monkeypatch) -
 
     monkeypatch.setattr(sync, "_mc", fake_mc)
 
-    assert sync.push_directories([working_dir, secret_dir, nested_mc_dir]) == [".qwenpaw"]
+    assert sync.push_directories([working_dir, secret_dir, nested_mc_dir]) == [
+        ".qwenpaw",
+        ".qwenpaw.secret",
+    ]
     assert commands == [
         (
             "mirror",
@@ -367,6 +368,12 @@ def test_push_directories_mirrors_migration_roots(tmp_path: Path, monkeypatch) -
             "agentteams/agentteams-storage/agents/worker-a/.qwenpaw/",
             "--overwrite",
             "--exclude", ".mc.bin/config.json",
+        ),
+        (
+            "mirror",
+            f"{secret_dir}/",
+            "agentteams/agentteams-storage/agents/worker-a/.qwenpaw.secret/",
+            "--overwrite",
         ),
     ]
 
@@ -1680,7 +1687,7 @@ def test_skill_versions_include_nested_files_and_same_length_edits(tmp_path, mon
     assert sync.skill_versions()["demo"] != after["demo"]
 
 
-def test_redact_secret_json_blanks_credentials_and_keeps_scaffolding() -> None:
+def test_redact_secret_json_blanks_runtime_tokens_and_keeps_model_config() -> None:
     raw = json.dumps({
         "channels": {
             "agentteams_matrix": {
@@ -1698,6 +1705,14 @@ def test_redact_secret_json_blanks_credentials_and_keeps_scaffolding() -> None:
         "running": {
             "reme_light_memory_config": {
                 "embedding_model_config": {"api_key": "embedding-secret"},
+                "reranker_config": {"api_key": "reranker-secret"},
+            },
+        },
+        "agents": {
+            "llm_routing": {
+                "enabled": True,
+                "local": {"provider_id": "agentteams-gateway", "model": "qwen3.6-27b-fp8"},
+                "cloud": {"provider_id": "openrouter", "model": "some/model"},
             },
         },
         "mcp": {
@@ -1720,7 +1735,20 @@ def test_redact_secret_json_blanks_credentials_and_keeps_scaffolding() -> None:
     assert redacted["channels"]["dingtalk"]["card_template_key"] == "template-key"
     assert redacted["channels"]["dingtalk"]["client_secret"] == ""
     assert redacted["channels"]["telegram"]["bot_token"] == ""
-    assert redacted["running"]["reme_light_memory_config"]["embedding_model_config"]["api_key"] == ""
+    # Model/provider configuration survives a recreate: credential-shaped
+    # fields under model config containers are not blanked.
+    assert (
+        redacted["running"]["reme_light_memory_config"]["embedding_model_config"]["api_key"]
+        == "embedding-secret"
+    )
+    assert (
+        redacted["running"]["reme_light_memory_config"]["reranker_config"]["api_key"]
+        == "reranker-secret"
+    )
+    assert redacted["agents"]["llm_routing"]["local"] == {
+        "provider_id": "agentteams-gateway",
+        "model": "qwen3.6-27b-fp8",
+    }
     assert (
         redacted["mcp"]["clients"]["anysearch"]["headers"]["Authorization"]
         == "Bearer ${ANYSEARCH_API_KEY}"
@@ -1737,7 +1765,30 @@ def test_secret_json_path_detection() -> None:
     assert not _is_secret_json_path(Path("SOUL.md"))
 
 
-def test_push_local_skips_local_only_paths_and_redacts_secret_json(
+def test_model_config_secret_paths_sync_but_runtime_state_stays_local() -> None:
+    # Model/provider config + MCP credentials must survive a recreate.
+    for rel in (
+        ".qwenpaw.secret/.master_key",
+        ".qwenpaw.secret/providers/active_model.json",
+        ".qwenpaw.secret/providers/custom/agentteams-gateway.json",
+        ".qwenpaw/workspaces/default/credentials.yaml",
+        ".qwenpaw/workspaces/other/credentials.yaml",
+        ".qwenpaw/config.json",
+        ".qwenpaw/workspaces/default/agent.json",
+    ):
+        assert not _is_local_only_path(Path(rel)), rel
+    # Runtime-regenerated auth/alias state never goes to object storage.
+    for rel in (
+        ".qwenpaw/matrix_auth_state.json",
+        ".qwenpaw/matrix_sync_token",
+        ".mc/config.json",
+        ".mc.bin/config.json",
+        "credentials/token",
+    ):
+        assert _is_local_only_path(Path(rel)), rel
+
+
+def test_push_local_syncs_model_secrets_and_skips_runtime_only_paths(
     tmp_path: Path, monkeypatch,
 ) -> None:
     secret_dir = tmp_path / "agents" / "worker-a" / ".qwenpaw.secret"
@@ -1797,30 +1848,37 @@ def test_push_local_skips_local_only_paths_and_redacts_secret_json(
         ".qwenpaw/workspaces/default/agent.json",
         ".qwenpaw/config.json",
         ".qwenpaw/workspaces/default/chats.json",
+        ".qwenpaw/workspaces/default/credentials.yaml",
+        ".qwenpaw.secret/.master_key",
+        ".qwenpaw.secret/providers/custom/agentteams-gateway.json",
     }
     assert set(pushed) == expected
     prefix = "agentteams/agentteams-storage/agents/worker-a/"
     assert set(uploads) == {prefix + path for path in expected}
     for key in uploads:
-        assert "qwenpaw.secret" not in key
-        assert "credentials.yaml" not in key
         assert "matrix_auth_state" not in key
         assert "matrix_sync_token" not in key
         assert ".mc.bin" not in key
+        assert ".mc/" not in key
     uploaded_agent = json.loads(uploads[prefix + ".qwenpaw/workspaces/default/agent.json"])
     assert uploaded_agent["channels"]["agentteams_matrix"]["access_token"] == ""
     assert uploaded_agent["channels"]["agentteams_matrix"]["user_id"] == "@worker:test"
     assert uploaded_agent["channels"]["dingtalk"]["card_template_key"] == "template-key"
     assert uploaded_agent["channels"]["dingtalk"]["client_secret"] == ""
     assert uploaded_agent["channels"]["telegram"]["bot_token"] == ""
-    assert uploaded_agent["running"]["reme_light_memory_config"]["embedding_model_config"]["api_key"] == ""
+    assert uploaded_agent["running"]["reme_light_memory_config"]["embedding_model_config"]["api_key"] == "embedding-secret"
     uploaded_config = json.loads(uploads[prefix + ".qwenpaw/config.json"])
     assert uploaded_config["channels"]["dingtalk"]["card_template_key"] == "template-key"
     assert uploaded_config["channels"]["dingtalk"]["client_secret"] == ""
     assert uploaded_config["channels"]["telegram"]["bot_token"] == ""
+    # Secrets needed for model config are uploaded byte-for-byte (the provider
+    # record holds an ENC:-encrypted key; the master key travels with it).
+    assert uploads[prefix + ".qwenpaw.secret/.master_key"] == ("k" * 64).encode()
+    assert uploads[prefix + ".qwenpaw.secret/providers/custom/agentteams-gateway.json"] == b"{}"
+    assert uploads[prefix + ".qwenpaw/workspaces/default/credentials.yaml"] == b"encrypted-secrets"
 
 
-def test_push_paths_redacts_secret_json_and_skips_local_only(
+def test_push_paths_syncs_model_secrets_and_redacts_secret_json(
     tmp_path: Path, monkeypatch,
 ) -> None:
     sync = _sync(tmp_path)
@@ -1857,11 +1915,15 @@ def test_push_paths_redacts_secret_json_and_skips_local_only(
     assert sync.push_paths([soul, agent, secret, credentials]) == [
         "SOUL.md",
         ".qwenpaw/workspaces/default/agent.json",
+        ".qwenpaw.secret/.master_key",
+        ".qwenpaw/workspaces/default/credentials.yaml",
     ]
     prefix = "agentteams/agentteams-storage/agents/worker-a/"
     assert set(uploads) == {
         prefix + "SOUL.md",
         prefix + ".qwenpaw/workspaces/default/agent.json",
+        prefix + ".qwenpaw.secret/.master_key",
+        prefix + ".qwenpaw/workspaces/default/credentials.yaml",
     }
     uploaded = json.loads(uploads[prefix + ".qwenpaw/workspaces/default/agent.json"])
     assert uploaded["channels"]["agentteams_matrix"]["access_token"] == ""
@@ -1888,7 +1950,7 @@ def test_push_paths_refuses_unparseable_secret_json(tmp_path: Path, monkeypatch)
     assert uploads == []
 
 
-def test_push_directories_excludes_secret_json_and_pushes_redacted_copy(
+def test_push_directories_mirrors_model_secrets_and_redacts_secret_json(
     tmp_path: Path, monkeypatch,
 ) -> None:
     sync = _sync(tmp_path)
@@ -1923,7 +1985,8 @@ def test_push_directories_excludes_secret_json_and_pushes_redacted_copy(
         if arg == "--exclude"
     ]
     assert "workspaces/default/agent.json" in excludes
-    assert "workspaces/default/credentials.yaml" in excludes
+    # credentials.yaml is now model/MCP state that must survive a recreate.
+    assert "workspaces/default/credentials.yaml" not in excludes
     assert "matrix_auth_state.json" in excludes
     assert "workspaces/default/chats.json" not in excludes
     prefix = "agentteams/agentteams-storage/agents/worker-a/"
@@ -1932,7 +1995,7 @@ def test_push_directories_excludes_secret_json_and_pushes_redacted_copy(
     assert uploaded["channels"]["agentteams_matrix"]["access_token"] == ""
 
 
-def test_flush_redacts_secret_json_and_skips_local_only(
+def test_flush_syncs_model_secrets_and_redacts_secret_json(
     tmp_path: Path, monkeypatch,
 ) -> None:
     sync = _sync(tmp_path)
@@ -1959,15 +2022,21 @@ def test_flush_redacts_secret_json_and_skips_local_only(
     result = sync.flush()
 
     assert result["ok"] is True
-    assert result["uploaded"] == [".qwenpaw/workspaces/default/agent.json"]
+    assert result["uploaded"] == [
+        ".qwenpaw.secret/.master_key",
+        ".qwenpaw/workspaces/default/agent.json",
+    ]
     prefix = "agentteams/agentteams-storage/agents/worker-a/"
-    assert set(uploads) == {prefix + ".qwenpaw/workspaces/default/agent.json"}
+    assert set(uploads) == {
+        prefix + ".qwenpaw/workspaces/default/agent.json",
+        prefix + ".qwenpaw.secret/.master_key",
+    }
     uploaded = json.loads(uploads[prefix + ".qwenpaw/workspaces/default/agent.json"])
     assert uploaded["channels"]["agentteams_matrix"]["access_token"] == ""
-    assert not any("qwenpaw.secret" in key for key in uploads)
+    assert uploads[prefix + ".qwenpaw.secret/.master_key"] == ("k" * 64).encode()
 
 
-def test_configured_secret_dir_is_local_only(tmp_path: Path, monkeypatch) -> None:
+def test_configured_secret_dir_is_synced(tmp_path: Path, monkeypatch) -> None:
     secret_dir = tmp_path / "agents" / "worker-a" / "qwenpaw-secret"
     monkeypatch.setenv("QWENPAW_SECRET_DIR", str(secret_dir))
     sync = _sync(tmp_path)
@@ -1989,8 +2058,11 @@ def test_configured_secret_dir_is_local_only(tmp_path: Path, monkeypatch) -> Non
 
     monkeypatch.setattr(sync, "_mc", fake_mc)
 
-    assert push_local(sync, since=0) == ["SOUL.md"]
-    assert pushed == ["agentteams/agentteams-storage/agents/worker-a/SOUL.md"]
+    assert push_local(sync, since=0) == ["SOUL.md", "qwenpaw-secret/providers.json"]
+    assert pushed == [
+        "agentteams/agentteams-storage/agents/worker-a/SOUL.md",
+        "agentteams/agentteams-storage/agents/worker-a/qwenpaw-secret/providers.json",
+    ]
     commands.clear()
     sync.mirror_all()
     worker_mirror = next(
@@ -2002,5 +2074,5 @@ def test_configured_secret_dir_is_local_only(tmp_path: Path, monkeypatch) -> Non
         (worker_mirror[index], worker_mirror[index + 1])
         for index in range(len(worker_mirror) - 1)
     }
-    assert ("--exclude", "qwenpaw-secret/**") in pairs
-    assert _is_local_only_path(Path("qwenpaw-secret/providers.json"), ("qwenpaw-secret",))
+    assert ("--exclude", "qwenpaw-secret/**") not in pairs
+    assert not _is_local_only_path(Path("qwenpaw-secret/providers.json"))
