@@ -3156,48 +3156,31 @@ class AgentTeamsMatrixChannel(BaseChannel):
         if (getattr(event, "source", {}) or {}).get("content", {}).get("org.agentteams.progress_only") is True:
             return
         content = (getattr(event, "source", {}) or {}).get("content", {})
-        control = content.get("org.agentteams.coordination")
-        control_meta = control.get("channel_meta", {}) if isinstance(control, dict) else {}
-        assignment = control_meta.get("teamharness_coordination", {}) if isinstance(control_meta, dict) else {}
-        assistant_control = isinstance(assignment, dict) and assignment.get("kind") in {"assistant_digest", "task_persist"}
-        verified_control = None
-        canonical_text = None
+        control = None
         if "org.agentteams.coordination" in content:
             from task_coordination import notification, IgnoredNotification
             try:
-                canonical = await asyncio.to_thread(notification, content, room.room_id, event.sender, self._user_id, event_id=event.event_id)
+                control = await asyncio.to_thread(
+                    notification, content, room.room_id, event.sender, self._user_id,
+                    event_id=event.event_id,
+                )
             except IgnoredNotification:
                 return
-            if canonical is not None:
-                # Compact Matrix wire (no control.input) is verified against the
-                # Controller receipt; use the receipt's canonical input/meta so
-                # large handoff specs stay under the 65,535-byte PDU limit.
-                verified_control = {"session_id": canonical["session_id"], "channel_meta": canonical["meta"],
-                    "input": [{"content": [{"text": canonical["text"]}]}]}
-                canonical_text = canonical["text"]
-            if self._task_execution and canonical["meta"]["teamharness_coordination"]["kind"] == "task_assigned":
+            # Compact events omit input. Even on legacy events only the
+            # authenticated receipt may supply the prompt and routing metadata.
+            if control is None:
+                return
+            control_meta = control["meta"]
+            assignment = control_meta["teamharness_coordination"]
+            if self._task_execution and assignment["kind"] == "task_assigned":
                 if prepare:
                     return await prepare(room.room_id, event, "task_notification",
-                        task_id=canonical["meta"]["teamharness_coordination"]["task_id"])
+                        task_id=assignment["task_id"])
                 if not input_key:
                     await self._task_execution.accept_input(room.room_id, event, "task_notification",
-                        task_id=canonical["meta"]["teamharness_coordination"]["task_id"])
-                await self._task_execution.recover(canonical["meta"]["teamharness_coordination"]["task_id"], event, source_room=room.room_id, source_text=canonical["text"])
-                return
-        if verified_control is not None:
-            control = verified_control
-        control_meta = control.get("channel_meta", {}) if isinstance(control, dict) else {}
-        if control is not None:
-            if not isinstance(control_meta, dict):
-                return
-            assignment = control_meta.get("teamharness_coordination", {})
-            if not isinstance(assignment, dict):
-                return
-            try:
-                control_text = control["input"][0]["content"][0]["text"]
-            except (KeyError, IndexError, TypeError):
-                return
-            if not isinstance(control_text, str):
+                        task_id=assignment["task_id"])
+                await self._task_execution.recover(assignment["task_id"], event,
+                    source_room=room.room_id, source_text=control["text"])
                 return
             expected_session = {
                 "task_persist": "coordination-persist:" + str(assignment.get("id", "")),
@@ -3241,14 +3224,12 @@ class AgentTeamsMatrixChannel(BaseChannel):
         text = getattr(event, "body", None) or content.get("body", "")
         report = (getattr(event, "source", {}) or {}).get("content", {}).get("org.agentteams.report", {})
         full_text = report.get("text") if isinstance(report, dict) else None
-        if isinstance(full_text, str) and len(full_text.encode("utf-8")) <= 16384:
+        if control is not None:
+            text = control["text"]
+        elif isinstance(full_text, str) and len(full_text.encode("utf-8")) <= 16384:
             preview = "\n".join(full_text.splitlines()[:5])
             if preview and text.startswith(preview):
                 text = full_text
-        if canonical_text is not None:
-            # Verify-then-use: the Matrix body is only a projection; the
-            # authenticated receipt input is the model-visible prompt.
-            text = canonical_text
 
         # Use Matrix API to reliably detect DM rooms
         # (nio's room.users is unreliable after token restore)
@@ -3430,7 +3411,7 @@ class AgentTeamsMatrixChannel(BaseChannel):
         ]
         is_slash_cmd = command_text.startswith("/")
         if control is not None:
-            content_parts = [TextContent(type=ContentType.TEXT, text=control["input"][0]["content"][0]["text"])]
+            content_parts = [TextContent(type=ContentType.TEXT, text=control["text"])]
         elif private == "manager" and not is_slash_cmd:
             from agentteams_matrix.assistant_topics import MANAGER_CONTEXT
             content_parts.insert(0, TextContent(type=ContentType.TEXT, text=MANAGER_CONTEXT))

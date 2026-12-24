@@ -267,19 +267,18 @@ def test_compare_plugin_versions_orders_release_and_prerelease(tmp_path: Path) -
     assert worker._compare_plugin_versions("not-a-version", "0.3.0") is None
 
 
-def test_bundled_matrix_channel_plugin_uses_010_baseline(tmp_path: Path) -> None:
-    """Main and all PRs keep the bundled matrix channel at 0.1.0. A previously
-    installed 0.1.1-beta.1 package is newer than the baseline and is preserved
-    by the version-aware sync; no legacy migration is performed."""
+def test_bundled_matrix_channel_plugin_outranks_legacy_prerelease(tmp_path: Path) -> None:
+    """The bundled matrix channel is a newer implementation than the legacy
+    0.1.1-beta.1 plugin still installed in some workers; a lower manifest
+    version would make _prepare_builtin_plugin preserve the old plugin."""
     manifest = json.loads(
         (Path(__file__).resolve().parents[1] / "adapters" / "matrix" / "plugin.json").read_text(encoding="utf-8")
     )
     worker = Worker(_config(tmp_path))
-    assert manifest["version"] == "0.1.0"
-    assert worker._compare_plugin_versions("0.1.1-beta.1", manifest["version"]) == 1
+    assert worker._compare_plugin_versions("0.1.1-beta.1", manifest["version"]) == -1
 
 
-def test_prepare_builtin_plugin_preserves_newer_legacy_matrix_channel_plugin(tmp_path: Path) -> None:
+def test_prepare_builtin_plugin_upgrades_legacy_matrix_channel_plugin(tmp_path: Path) -> None:
     manifest = json.loads(
         (Path(__file__).resolve().parents[1] / "adapters" / "matrix" / "plugin.json").read_text(encoding="utf-8")
     )
@@ -296,8 +295,8 @@ def test_prepare_builtin_plugin_preserves_newer_legacy_matrix_channel_plugin(tmp
 
     Worker(config)._prepare_builtin_plugin("agentteams-matrix-channel", source)
 
-    assert json.loads((target / "plugin.json").read_text(encoding="utf-8"))["version"] == "0.1.1-beta.1"
-    assert "apply_legacy" in (target / "plugin.py").read_text(encoding="utf-8")
+    assert json.loads((target / "plugin.json").read_text(encoding="utf-8"))["version"] == manifest["version"]
+    assert "apply_bundled" in (target / "plugin.py").read_text(encoding="utf-8")
 
 
 def test_link_workspace_shared_points_to_canonical_shared(tmp_path: Path) -> None:
