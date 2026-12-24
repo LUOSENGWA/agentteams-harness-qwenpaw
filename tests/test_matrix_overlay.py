@@ -1490,3 +1490,64 @@ def test_inspection_emits_only_the_explicit_intervention_without_wake_relation()
         channel.send.assert_awaited_once_with("!room:test", "Need a decision", {"room_id": "!room:test"})
 
     asyncio.run(run())
+
+
+@pytest.mark.parametrize("legacy,stale", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize("managed", [False, True])
+def test_handoff_uses_verified_receipt_at_enqueue(monkeypatch, legacy, stale, managed):
+    """Compact and older events must deliver only the authenticated prompt."""
+    from unittest.mock import AsyncMock
+
+    import task_coordination
+
+    channel = _make_inbound_channel()
+    if managed:
+        channel._task_execution = SimpleNamespace(
+            accept_input=AsyncMock(return_value="key"), supplement=AsyncMock(return_value=False),
+        )
+    room = _FakeTaskRoom()
+    event = _matrix_event("projection only", mentioned=True)
+    identity = "a" * 32
+    session = "coordination-handoff:" + identity
+    meta = {
+        "sender_id": event.sender,
+        "room_id": room.room_id,
+        "agent_matrix_user_id": channel._user_id,
+        "teamharness_coordination": {"kind": "handoff", "id": identity},
+    }
+    prompt = "完整任务说明" * 12000
+    wire = {"session_id": session, "channel_meta": meta}
+    if legacy:
+        wire["input"] = [{"content": [{"text": "unverified wire input"}]}]
+    event.source["content"]["org.agentteams.coordination"] = wire
+    receipt = {
+        "status": "completed", "native_id": "matrix:" + ("$old" if stale else event.event_id),
+        "room_id": room.room_id, "actor": event.sender, "recipient": channel._user_id,
+        "control": {
+            "session_id": session,
+            "channel_meta": {**meta, "main_task_id": "verified-main"},
+            "input": [{"content": [{"text": prompt}]}],
+        },
+    }
+
+    def fetch(path):
+        assert path == "coordination/events/" + identity
+        return receipt
+
+    verify = task_coordination.notification
+    monkeypatch.setattr(task_coordination, "notification",
+                        lambda *a, **kw: verify(*a, fetch=fetch, **kw))
+    asyncio.run(channel._on_room_event(room, event))
+    if stale:
+        if managed:
+            channel._task_execution.accept_input.assert_not_awaited()
+        assert not channel.enqueued
+        return
+    assert len(channel.enqueued) == 1
+    payload = channel.enqueued[0]
+    assert _first_text(payload) == prompt
+    assert payload["meta"]["teamharness_coordination_session"] == session
+    assert payload["meta"]["main_task_id"] == "verified-main"
+    if managed:
+        channel._task_execution.accept_input.assert_awaited_once_with(room.room_id, event, "control")
+        assert payload["meta"]["shared_input_keys"] == ["key"]
