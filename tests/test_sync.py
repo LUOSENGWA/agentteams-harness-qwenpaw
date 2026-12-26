@@ -2086,3 +2086,28 @@ def test_push_skips_transient_temp_files(tmp_path: Path) -> None:
     assert _skip_background_push(Path("notes/report.partial"))
     assert not _skip_background_push(Path(".qwenpaw.secret/providers/builtin/openrouter.json"))
     assert not _skip_background_push(Path("workspace/result.md"))
+
+
+def test_mirror_all_falls_back_to_allowed_shared_subprefixes(tmp_path: Path, monkeypatch) -> None:
+    sync = FileSync(
+        worker_name="w1",
+        endpoint="http://storage:9000",
+        access_key="ak",
+        secret_key="sk",
+        bucket="agentteams-storage",
+        local_dir=tmp_path / "worker",
+        shared_dir=tmp_path / "shared",
+    )
+    monkeypatch.setattr(sync, "ensure_alias", lambda timeout=None: None)
+    calls: list[str] = []
+
+    def fake_mirror(remote_prefix: str, local_dir: Path) -> None:
+        calls.append(remote_prefix)
+        if remote_prefix == "shared":
+            raise RuntimeError("storage access denied")
+
+    monkeypatch.setattr(sync, "_mirror_prefix", fake_mirror)
+    sync.mirror_all()
+    assert calls[0] == "agents/w1"
+    assert calls[1] == "shared"
+    assert calls[2:] == [f"shared/{sub}" for sub in ("tasks", "events", "reports", "knowledge", "projects")]

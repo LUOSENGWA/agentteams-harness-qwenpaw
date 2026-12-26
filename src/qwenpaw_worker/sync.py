@@ -774,10 +774,33 @@ class FileSync:
             local_dir,
         )
 
+    # The storage policy grants a worker only the shared sub-trees it may read
+    # (tasks/events read-write, reports/knowledge read-only, projects for Team
+    # Leaders), so a denied sub-prefix must not fail worker startup.
+    _SHARED_SUBPREFIXES = ("tasks", "events", "reports", "knowledge", "projects")
+
     def mirror_all(self) -> None:
         self.ensure_alias()
         self._mirror_prefix(self.remote_prefix, self.local_dir)
-        self._mirror_prefix(self.shared_prefix, self.shared_dir)
+        try:
+            self._mirror_prefix(self.shared_prefix, self.shared_dir)
+        except Exception as exc:
+            logger.warning(
+                "shared mirror fell back to per-sub-prefix component=sync worker=%s error=%s",
+                self.worker_name,
+                exc,
+            )
+            for sub in self._SHARED_SUBPREFIXES:
+                remote = f"{self.shared_prefix}/{sub}"
+                try:
+                    self._mirror_prefix(remote, self.shared_dir / sub)
+                except Exception as sub_exc:
+                    logger.warning(
+                        "shared mirror skipped component=sync worker=%s remote=%s error=%s",
+                        self.worker_name,
+                        remote,
+                        sub_exc,
+                    )
 
     def mirror_prefix(self, remote_prefix: str, local_dir: Path) -> None:
         self.ensure_alias()
