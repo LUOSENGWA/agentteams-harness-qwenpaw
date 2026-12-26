@@ -1325,7 +1325,8 @@ def _skip_background_push(
     excluded_files = {".DS_Store", "qwenpaw.log", "heartbeat.json", "token_usage.json"}
     if rel.name in excluded_files:
         return True
-    return rel.suffix in {".lock", ".pyc"}
+    # Atomic writes stage content in a sibling temp file; never upload those.
+    return rel.suffix in {".lock", ".pyc", ".tmp", ".partial"}
 
 
 def push_local(sync: FileSync, since: float = 0) -> List[str]:

@@ -2076,3 +2076,13 @@ def test_configured_secret_dir_is_synced(tmp_path: Path, monkeypatch) -> None:
     }
     assert ("--exclude", "qwenpaw-secret/**") not in pairs
     assert not _is_local_only_path(Path("qwenpaw-secret/providers.json"))
+
+
+def test_push_skips_transient_temp_files(tmp_path: Path) -> None:
+    from qwenpaw_worker.sync import _skip_background_push
+
+    assert _skip_background_push(Path(".qwenpaw.secret/providers/builtin/.openrouter.4w9essg6.tmp"))
+    assert _skip_background_push(Path(".qwenpaw/workspaces/default/.chats.json.c30521d739a398c7.tmp"))
+    assert _skip_background_push(Path("notes/report.partial"))
+    assert not _skip_background_push(Path(".qwenpaw.secret/providers/builtin/openrouter.json"))
+    assert not _skip_background_push(Path("workspace/result.md"))
