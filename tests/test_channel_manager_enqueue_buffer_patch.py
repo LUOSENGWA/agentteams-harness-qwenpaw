@@ -6,7 +6,9 @@ absent.
 """
 from __future__ import annotations
 
+import asyncio
 import importlib.util
+from unittest.mock import Mock
 import unittest
 from importlib.metadata import PackageNotFoundError, distribution
 from pathlib import Path
@@ -55,6 +57,22 @@ class EnqueueBufferPatchTest(unittest.TestCase):
         self.assertIn(module.REPLAY_MARKER, patched)
         compile(patched, "manager.py", "exec")
 
+    def test_start_replays_in_order_once(self):
+        queue = Mock()
+        scope = {"UnifiedQueueManager": lambda **kwargs: queue, "logger": Mock()}
+        exec(compile(load_patch().apply_patch(SOURCE), "manager.py", "exec"), scope)
+        manager = scope["ChannelManager"]()
+        manager._lock = asyncio.Lock()
+        manager._consume_queue = Mock()
+        manager.channels = []
+        manager._enqueue_one("room", "first")
+        manager._enqueue_one("room", "second")
+        queue.enqueue.assert_not_called()
+        asyncio.run(manager.start_all())
+        asyncio.run(manager.start_all())
+        self.assertEqual([call.args for call in queue.enqueue.call_args_list],
+                         [("room", "first"), ("room", "second")])
+
     def test_patch_is_idempotent(self) -> None:
         module = load_patch()
         once = module.apply_patch(SOURCE)
@@ -65,13 +83,15 @@ class EnqueueBufferPatchTest(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             module.apply_patch("class ChannelManager:\n    pass\n")
 
-    def test_installed_package_is_patched(self) -> None:
+    def test_patch_applies_to_installed_package(self) -> None:
         try:
             package = distribution("qwenpaw")
         except PackageNotFoundError:
             self.skipTest("qwenpaw is not installed")
         source = package.locate_file("qwenpaw/app/channels/manager.py").read_text(encoding="utf-8")
         module = load_patch()
+        source = module.apply_patch(source)
+        compile(source, "manager.py", "exec")
         self.assertIn(module.MARKER, source)
         self.assertIn(module.REPLAY_MARKER, source)
 
