@@ -56,3 +56,30 @@ def test_disabled_workerflow_preserves_mcp_credentials_for_reenable(tmp_path, mo
     assert updated[-1][1]["enabled"] is True
     assert deleted == []
 
+
+
+def test_builtin_mcp_env_only_forwards_required_runtime_keys(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "worker")
+    monkeypatch.setenv("AGENTTEAMS_KERNEL_TASKFORGE", "true")
+    monkeypatch.setenv("AGENTTEAMS_PRIVATE_TMPDIR", "/tmp/private")
+    monkeypatch.setenv("AGENTTEAMS_WORKER_GATEWAY_KEY", "gateway-secret")
+    monkeypatch.setenv("TEAMHARNESS_COORDINATION_URL", "http://coordination")
+    monkeypatch.setenv("UNRELATED_SERVICE_TOKEN", "must-not-leak")
+    worker = make_worker(tmp_path, monkeypatch)
+    created = []
+    worker.api_client = SimpleNamespace(
+        list_mcp=lambda: [],
+        create_mcp=lambda name, payload: created.append((name, payload)),
+        update_mcp=lambda name, payload: None,
+    )
+
+    worker._configure_builtin_plugin_mcp_clients()
+
+    assert created and created[0][0] == "teamharness"
+    env = created[0][1]["env"]
+    assert env["AGENTTEAMS_AGENT_ROLE"] == "worker"
+    assert env["AGENTTEAMS_KERNEL_TASKFORGE"] == "true"
+    assert env["AGENTTEAMS_PRIVATE_TMPDIR"] == "/tmp/private"
+    assert "AGENTTEAMS_WORKER_GATEWAY_KEY" not in env
+    assert env["TEAMHARNESS_COORDINATION_URL"] == "http://coordination"
+    assert "UNRELATED_SERVICE_TOKEN" not in env
