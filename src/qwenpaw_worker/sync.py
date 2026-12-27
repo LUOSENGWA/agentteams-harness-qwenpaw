@@ -233,6 +233,11 @@ def _looks_like_missing_object_error(stderr: Optional[str] | bytes) -> bool:
     return "Object does not exist" in text or "The specified key does not exist" in text
 
 
+def _shared_access_denied(exc: RuntimeError) -> bool:
+    message = str(exc).lower()
+    return any(marker in message for marker in ("access denied", "accessdenied", "access is denied"))
+
+
 def _mc_error_message(exc: subprocess.CalledProcessError) -> str:
     text = _to_text(exc.stderr or exc.stdout).strip()
     return text or f"mc exited with status {exc.returncode}"
@@ -800,10 +805,37 @@ class FileSync:
             local_dir,
         )
 
+    # The storage policy grants a worker only the shared sub-trees it may read
+    # (tasks/events read-write, reports/knowledge read-only, projects for Team
+    # Leaders), so a denied sub-prefix must not fail worker startup.
+    _SHARED_SUBPREFIXES = ("tasks", "events", "reports", "knowledge", "projects")
+
     def mirror_all(self) -> None:
         self.ensure_alias()
         self._mirror_prefix(self.remote_prefix, self.local_dir)
-        self._mirror_prefix(self.shared_prefix, self.shared_dir)
+        try:
+            self._mirror_prefix(self.shared_prefix, self.shared_dir)
+        except RuntimeError as exc:
+            if not _shared_access_denied(exc):
+                raise
+            logger.warning(
+                "shared mirror fell back to per-sub-prefix component=sync worker=%s error=%s",
+                self.worker_name,
+                exc,
+            )
+            for sub in self._SHARED_SUBPREFIXES:
+                remote = f"{self.shared_prefix}/{sub}"
+                try:
+                    self._mirror_prefix(remote, self.shared_dir / sub)
+                except RuntimeError as sub_exc:
+                    if not _shared_access_denied(sub_exc):
+                        raise
+                    logger.warning(
+                        "shared mirror skipped component=sync worker=%s remote=%s error=%s",
+                        self.worker_name,
+                        remote,
+                        sub_exc,
+                    )
 
     def mirror_prefix(self, remote_prefix: str, local_dir: Path) -> None:
         self.ensure_alias()
@@ -1356,7 +1388,8 @@ def _skip_background_push(
     excluded_files = {".DS_Store", "qwenpaw.log", "heartbeat.json", "token_usage.json"}
     if rel.name in excluded_files:
         return True
-    return rel.suffix in {".lock", ".pyc"}
+    # Atomic writes stage content in a sibling temp file; never upload those.
+    return rel.suffix in {".lock", ".pyc", ".tmp", ".partial"}
 
 
 def push_local(sync: FileSync, since: float = 0) -> List[str]:

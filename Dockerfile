@@ -209,6 +209,7 @@ COPY scripts/patch-qwenpaw-matrix-cron-final.py /opt/agentteams/scripts/patch-qw
 COPY scripts/patch-qwenpaw-startup-discovery.py /opt/agentteams/scripts/patch-qwenpaw-startup-discovery.py
 COPY scripts/patch-qwenpaw-private-cleanup.py /opt/agentteams/scripts/patch-qwenpaw-private-cleanup.py
 COPY scripts/patch-qwenpaw-prompt-shell.py /opt/agentteams/scripts/patch-qwenpaw-prompt-shell.py
+COPY scripts/patch-qwenpaw-channel-manager-enqueue-buffer.py /opt/agentteams/scripts/patch-qwenpaw-channel-manager-enqueue-buffer.py
 # In-place runtime upgrade: two-phase orchestrator + checker CLI, kept next to
 # the patch script so the orchestrator's `$(dirname $0)` resolution finds both
 # the patch (re-applied after an S3 package swap) and the checker.
@@ -220,6 +221,7 @@ RUN /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-startup-d
     /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-matrix-cron-final.py && \
     /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-private-cleanup.py && \
     /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-prompt-shell.py && \
+    /opt/venv/qwenpaw/bin/python /opt/agentteams/scripts/patch-qwenpaw-channel-manager-enqueue-buffer.py && \
     /opt/venv/qwenpaw/bin/python /tmp/check_driver_policy_reload.py && \
     rm /tmp/check_driver_policy_reload.py
 
