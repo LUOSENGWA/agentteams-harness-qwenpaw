@@ -58,7 +58,7 @@ def test_disabled_workerflow_preserves_mcp_credentials_for_reenable(tmp_path, mo
 
 
 
-def test_builtin_mcp_env_forwards_agentteams_and_teamharness_prefixes(tmp_path, monkeypatch):
+def test_builtin_mcp_env_only_forwards_required_runtime_keys(tmp_path, monkeypatch):
     monkeypatch.setenv("AGENTTEAMS_AGENT_ROLE", "worker")
     monkeypatch.setenv("AGENTTEAMS_KERNEL_TASKFORGE", "true")
     monkeypatch.setenv("AGENTTEAMS_PRIVATE_TMPDIR", "/tmp/private")
@@ -80,6 +80,6 @@ def test_builtin_mcp_env_forwards_agentteams_and_teamharness_prefixes(tmp_path, 
     assert env["AGENTTEAMS_AGENT_ROLE"] == "worker"
     assert env["AGENTTEAMS_KERNEL_TASKFORGE"] == "true"
     assert env["AGENTTEAMS_PRIVATE_TMPDIR"] == "/tmp/private"
-    assert env["AGENTTEAMS_WORKER_GATEWAY_KEY"] == "gateway-secret"
+    assert "AGENTTEAMS_WORKER_GATEWAY_KEY" not in env
     assert env["TEAMHARNESS_COORDINATION_URL"] == "http://coordination"
     assert "UNRELATED_SERVICE_TOKEN" not in env

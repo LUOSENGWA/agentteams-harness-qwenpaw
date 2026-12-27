@@ -1003,13 +1003,8 @@ def _human_matrix_id(entry: Any, own_id: str) -> str:
 
 
 def _leader_team_names(team: Any) -> set[str]:
-    names: set[str] = set()
-    if isinstance(team, dict):
-        for key in ("name", "teamName"):
-            value = team.get(key)
-            if isinstance(value, str) and value:
-                names.add(value)
-    return names
+    name = team.get("name") if isinstance(team, dict) else None
+    return {name} if isinstance(name, str) and name else set()
 
 
 def _leader_roster_human_ids(team: Any, own_id: str) -> set[str]:
@@ -1031,8 +1026,7 @@ def _scoped_registry_human_ids(team: Any, own_id: str, humans: Any) -> set[str]:
     """Registry humans a Leader may admit: L1, or scoped to this Team.
 
     A Human is in scope when it is a deployment admin (permissionLevel == 1)
-    or when its accessibleTeams names this Team by resource name or display
-    name (Team.spec.teamName).
+    or when its accessibleTeams names this Team by resource name. Display names are not authorization identifiers.
     """
     if not isinstance(humans, list):
         return set()
@@ -1044,7 +1038,8 @@ def _scoped_registry_human_ids(team: Any, own_id: str, humans: Any) -> set[str]:
         accessible = human.get("accessibleTeams")
         in_team = isinstance(accessible, list) and any(
             isinstance(entry, str) and entry in team_names for entry in accessible)
-        if human.get("permissionLevel") != 1 and not in_team:
+        level = human.get("permissionLevel")
+        if type(level) is not int or not (level == 1 or (level == 2 and in_team)):
             continue
         human_id = _human_matrix_id(human, own_id)
         if human_id:
@@ -1055,8 +1050,7 @@ def _scoped_registry_human_ids(team: Any, own_id: str, humans: Any) -> set[str]:
 def _leader_dm_human_ids(team: Any, own_id: str) -> set[str]:
     """Admit a Leader DM from the Team's admin/members or the scoped registry.
 
-    The Controller scopes GET /humans for Team Leaders to L1 humans and
-    humans whose accessibleTeams covers the Leader's own Team. That read is
+    When a Controller allows registry reads, enforce the Team scope locally. The read is
     best-effort: a forbidden/absent registry (for example an older
     Controller's 403), timeout or malformed payload keeps the Team-declared
     admin and humanMembers, so the existing DM path keeps working.

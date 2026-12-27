@@ -46,15 +46,15 @@ def test_leader_dm_admits_level1_human_outside_team_scope(monkeypatch, accessibl
     assert "@root:test" in plugin._leader_dm_human_ids(leader_team(), "@leader:test")
 
 
-@pytest.mark.parametrize("accessible", ["own-team", "Own Team"])
-def test_leader_dm_admits_team_scoped_human_by_resource_or_display_name(monkeypatch, accessible):
+@pytest.mark.parametrize("accessible", ["own-team"])
+def test_leader_dm_admits_team_scoped_human_by_resource_name(monkeypatch, accessible):
     plugin = load_plugin("leader_dm_scope_plugin")
     humans = [registry_human("alice", "@alice:test", level=2, teams=[accessible])]
     monkeypatch.setattr(plugin, "_controller_json", lambda path: {"humans": humans})
     assert plugin._leader_dm_human_ids(leader_team(), "@leader:test") == {"@alice:test"}
 
 
-@pytest.mark.parametrize("level,accessible", [(2, []), (3, ["other-team"]), (2, ["other-team"])])
+@pytest.mark.parametrize("level,accessible", [(2, []), (2, ["Own Team"]), (3, ["own-team"]), (True, []), (3, ["other-team"]), (2, ["other-team"])])
 def test_leader_dm_rejects_human_scoped_only_to_another_team(monkeypatch, level, accessible):
     plugin = load_plugin("leader_dm_other_team_plugin")
     humans = [registry_human("bob", "@bob:test", level=level, teams=accessible)]
@@ -168,7 +168,7 @@ def run_leader_dm(monkeypatch, sender, *, team, humans=None, registry_error=None
 @pytest.mark.parametrize("sender,humans,admitted", [
     ("@root:test", [registry_human("root", "@root:test", level=1, teams=["elsewhere"])], True),
     ("@alice:test", [registry_human("alice", "@alice:test", level=2, teams=["own-team"])], True),
-    ("@alice:test", [registry_human("alice", "@alice:test", level=2, teams=["Own Team"])], True),
+    ("@alice:test", [registry_human("alice", "@alice:test", level=2, teams=["Own Team"])], False),
     ("@bob:test", [registry_human("bob", "@bob:test", level=2, teams=["other-team"])], False),
     ("@bob:test", [], False),
 ])

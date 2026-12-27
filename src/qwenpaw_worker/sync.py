@@ -36,25 +36,22 @@ SQLITE_SIDECARS = ("-wal", "-shm", "-journal")
 # The image wrapper executes mc.bin, whose default config directory is .mc.bin.
 _MC_CONFIG_DIRS = (".mc", ".mc.bin")
 
-# Worker-home paths left out of object storage. These are runtime-only state
-# that is regenerated on every start: the Matrix login/sync cursor, the mc
-# storage alias, and the legacy top-level ``credentials/`` directory.
-#
-# QwenPaw's model configuration must survive container recreation, so it is
-# persisted: ``.qwenpaw.secret/**`` carries the master key plus the
-# (encrypted) provider records and active-model marker that define
-# custom/builtin providers, and the per-workspace ``credentials.yaml``
-# carries MCP credentials encrypted with the same key. Both are synced so a
-# re-created container keeps its model/provider selection instead of losing
-# it; only ciphertext reaches the access-controlled bucket.
-_LOCAL_ONLY_PREFIXES = ("credentials", ".mc", ".mc.bin")
+# Worker-home paths that carry local credentials. They must never be mirrored
+# to object storage: the Controller/worker env re-provisions the managed model,
+# Matrix and built-in MCP credentials on startup, and mc recreates its own
+# alias file. Keeping these paths local also keeps QwenPaw's master key out of
+# the bucket, so the credential stores encrypted with that key are excluded
+# together with it.
+_LOCAL_ONLY_PREFIXES = ("credentials", ".qwenpaw.secret", ".mc.bin")
 _LOCAL_ONLY_FILES = (
     ".qwenpaw/matrix_auth_state.json",
     ".qwenpaw/matrix_sync_token",
 )
 _LOCAL_ONLY_MIRROR_PATTERNS = (
+    ".qwenpaw.secret/**",
     ".qwenpaw/matrix_auth_state.json",
     ".qwenpaw/matrix_sync_token",
+    ".qwenpaw/workspaces/**/credentials.yaml",
 )
 # QwenPaw's native channel/agent config JSON embeds channel credentials. The
 # non-secret settings are still worth keeping in storage, so these files stay
@@ -90,20 +87,6 @@ _SECRET_JSON_FIELD_SUFFIXES = (
     "_auth_key",
     "_gateway_key",
 )
-# Model/provider configuration must survive a recreate, so credential-named
-# fields inside these containers are never blanked, even when literal. The
-# managed provider secrets themselves live in ``.qwenpaw.secret/providers``
-# (synced raw/encrypted); these containers cover the model slots, routing and
-# embedding/reranker keys that QwenPaw keeps in config.json / agent.json.
-_MODEL_CONFIG_CONTAINERS = frozenset({
-    "embedding_model_config",
-    "reranker_config",
-    "llm_routing",
-    "model_providers",
-    "active_model",
-    "fallback_models",
-    "subagent_model",
-})
 # Values that only *reference* an environment variable do not carry a
 # credential themselves (for example ``Bearer ${ANYSEARCH_API_KEY}``); keep
 # them so a restored MCP card still resolves its secret from the environment.
@@ -114,13 +97,22 @@ _SECRET_ENV_TEMPLATE_RE = re.compile(
 _SECRET_ENV_REF_RE = re.compile(r"^\s*env:[A-Za-z_][A-Za-z0-9_]*\s*$")
 
 
-def _is_local_only_path(rel: Path) -> bool:
-    """Return True for runtime-only worker-home paths kept off S3."""
+def _is_local_only_path(rel: Path, extra_prefixes: Iterable[str] = ()) -> bool:
+    """Return True for credential-bearing worker-home paths kept off S3."""
     rel_path = rel.as_posix()
-    for prefix in _LOCAL_ONLY_PREFIXES:
+    for prefix in (*_LOCAL_ONLY_PREFIXES, *extra_prefixes):
         if rel_path == prefix or rel_path.startswith(f"{prefix}/"):
             return True
-    return rel_path in _LOCAL_ONLY_FILES
+    if rel_path in _LOCAL_ONLY_FILES:
+        return True
+    # QwenPaw stores its per-workspace credential store next to the agent
+    # config. Match any workspace name so a second workspace cannot leak it.
+    return (
+        len(rel.parts) >= 4
+        and rel.parts[0] == ".qwenpaw"
+        and rel.parts[1] == "workspaces"
+        and rel.parts[-1] == "credentials.yaml"
+    )
 
 
 def _is_secret_json_path(rel: Path) -> bool:
@@ -148,21 +140,20 @@ def _is_secret_reference(value: str) -> bool:
     )
 
 
-def _redact_secret_json_value(value: object, preserve: bool = False) -> None:
+def _redact_secret_json_value(value: object) -> None:
     if isinstance(value, dict):
         for key in list(value):
-            child_preserve = preserve or str(key) in _MODEL_CONFIG_CONTAINERS
-            if _is_secret_json_field(str(key)) and not child_preserve:
+            if _is_secret_json_field(str(key)):
                 if not (
                     isinstance(value[key], str)
                     and _is_secret_reference(value[key])
                 ):
                     value[key] = ""
             else:
-                _redact_secret_json_value(value[key], child_preserve)
+                _redact_secret_json_value(value[key])
     elif isinstance(value, list):
         for item in value:
-            _redact_secret_json_value(item, preserve)
+            _redact_secret_json_value(item)
 
 
 def _redact_secret_json_bytes(data: bytes) -> bytes:
@@ -300,12 +291,43 @@ class FileSync:
         self.sync_state_path = Path(local_dir).parent / (
             f".{worker_name}-sync-state.json"
         )
+        # QWENPAW_SECRET_DIR is normally the default `.qwenpaw.secret`, but a
+        # deployment may point it elsewhere inside the worker home; keep that
+        # configured directory out of storage as well.
+        self._secret_prefixes = self._resolve_secret_prefixes()
         # #1391: every local->remote push path (the blocking flush, the
         # background push_local, and the on-demand push_directories) takes
         # this lock, so the same object is never uploaded concurrently
         # from two threads.
         self._push_lock = threading.Lock()
         self._failed_pushes: set[Path] = set()
+
+    def _resolve_secret_prefixes(self) -> tuple[str, ...]:
+        configured = os.environ.get("QWENPAW_SECRET_DIR", "").strip()
+        if not configured:
+            return ()
+        secret_dir = Path(configured).expanduser()
+        if not secret_dir.is_absolute():
+            workspace = os.environ.get("AGENT_WORKSPACE", "").strip()
+            base = (
+                Path(workspace)
+                if workspace
+                else self.local_dir / ".qwenpaw" / "workspaces" / "default"
+            )
+            secret_dir = base / secret_dir
+        try:
+            rel = secret_dir.resolve().relative_to(self.local_dir.resolve())
+        except ValueError:
+            return ()
+        return (rel.as_posix(),) if rel.parts else ()
+
+    def _secret_mirror_patterns(self) -> tuple[str, ...]:
+        patterns = list(_LOCAL_ONLY_MIRROR_PATTERNS)
+        for prefix in sorted(self._secret_prefixes):
+            pattern = f"{prefix}/**"
+            if pattern not in patterns:
+                patterns.append(pattern)
+        return tuple(patterns)
 
     def _secret_json_payload(self, rel: Path, path: Path) -> bytes | None:
         """Return redacted upload bytes for a credential-bearing JSON config.
@@ -540,7 +562,9 @@ class FileSync:
         for rel, entry in files.items():
             if not isinstance(entry, dict):
                 continue
-            if root == "worker" and _is_local_only_path(Path(rel)):
+            if root == "worker" and _is_local_only_path(
+                Path(rel), self._secret_prefixes,
+            ):
                 continue
             path = base / rel
             if not path.is_file() or path.is_symlink() or _database_sidecar(path):
@@ -607,7 +631,7 @@ class FileSync:
                 rel = path.resolve().relative_to(local_root).as_posix()
             except ValueError:
                 continue
-            if _is_local_only_path(Path(rel)):
+            if _is_local_only_path(Path(rel), self._secret_prefixes):
                 continue
             entry = files.get(rel)
             if not isinstance(entry, dict) or not entry.get("sha256"):
@@ -644,7 +668,9 @@ class FileSync:
             for rel, entry in (roots.get(root) or {}).items():
                 if not isinstance(entry, dict):
                     continue
-                if root == "worker" and _is_local_only_path(Path(rel)):
+                if root == "worker" and _is_local_only_path(
+                    Path(rel), self._secret_prefixes,
+                ):
                     continue
                 path = base / rel
                 if _database_sidecar(path):
@@ -682,7 +708,7 @@ class FileSync:
         # retained WAL's committed state as a standalone DB before mirroring.
         for path in local_dir.rglob("*"):
             if remote_prefix == self.remote_prefix and _is_local_only_path(
-                path.relative_to(local_dir),
+                path.relative_to(local_dir), self._secret_prefixes,
             ):
                 continue
             if path.is_file() and _native_database(path) and any(Path(str(path) + suffix).exists() for suffix in SQLITE_SIDECARS):
@@ -731,7 +757,7 @@ class FileSync:
         for suffix in SQLITE_SIDECARS:
             exclude_args.extend(("--exclude", ".qwenpaw/workspaces/**/*" + suffix))
         if remote_prefix == self.remote_prefix:
-            for pattern in _LOCAL_ONLY_MIRROR_PATTERNS:
+            for pattern in self._secret_mirror_patterns():
                 exclude_args.extend(("--exclude", pattern))
         for rel in sorted(protected):
             exclude_args.extend(("--exclude", rel))
@@ -840,7 +866,7 @@ class FileSync:
                 raise ValueError(f"path is outside worker storage root: {path}") from None
             if (
                 any(part in _MC_CONFIG_DIRS for part in rel.parts)
-                or _is_local_only_path(rel)
+                or _is_local_only_path(rel, self._secret_prefixes)
                 or (
                     workspace_prompt
                     and rel.as_posix() in _WORKSPACE_PROMPT_FILES
@@ -921,7 +947,7 @@ class FileSync:
                 raise ValueError(f"directory is outside worker storage root: {directory}") from None
             if (
                 any(part in _MC_CONFIG_DIRS for part in rel.parts)
-                or _is_local_only_path(rel)
+                or _is_local_only_path(rel, self._secret_prefixes)
             ):
                 continue
             remote = self._object_path(f"{self.remote_prefix}/{rel.as_posix()}")
@@ -946,7 +972,7 @@ class FileSync:
                 if any(part in _MC_CONFIG_DIRS for part in relative_path.parts):
                     excludes.append(rel_to_dir)
                     continue
-                if _is_local_only_path(rel / relative_path):
+                if _is_local_only_path(rel / relative_path, self._secret_prefixes):
                     excludes.append(rel_to_dir)
                     continue
                 if workspace_prompt and (rel / rel_to_dir).as_posix() in _WORKSPACE_PROMPT_FILES:
@@ -1121,7 +1147,9 @@ class FileSync:
                 except ValueError:
                     continue
                 rel = rel_path.as_posix()
-                if _skip_background_push(rel_path, workspace_prompt):
+                if _skip_background_push(
+                    rel_path, workspace_prompt, self._secret_prefixes,
+                ):
                     continue
                 call_timeout = storage_timeout(rel)
                 if deadline is not None and call_timeout is None:
@@ -1266,7 +1294,9 @@ class FileSync:
                 rel_path = path.relative_to(local_dir)
             except ValueError:
                 continue
-            if _skip_background_push(rel_path, workspace_prompt):
+            if _skip_background_push(
+                rel_path, workspace_prompt, self._secret_prefixes,
+            ):
                 continue
             try:
                 sha = _sha256_file(path)
@@ -1298,9 +1328,10 @@ _WORKSPACE_PROMPT_FILES |= {f".qwenpaw/workspaces/default/{name}" for name in _W
 def _skip_background_push(
     rel: Path,
     workspace_prompt: bool = False,
+    extra_local_only_prefixes: Iterable[str] = (),
 ) -> bool:
     rel_path = rel.as_posix()
-    if _is_local_only_path(rel):
+    if _is_local_only_path(rel, extra_local_only_prefixes):
         return True
     if workspace_prompt and rel_path in _WORKSPACE_PROMPT_FILES:
         return True
@@ -1364,7 +1395,7 @@ def _push_local_locked(sync: FileSync, since: float = 0) -> List[str]:
             continue
 
         rel = path.relative_to(local_dir)
-        if _skip_background_push(rel, workspace_prompt):
+        if _skip_background_push(rel, workspace_prompt, sync._secret_prefixes):
             continue
 
         key = f"{sync.remote_prefix}/{rel.as_posix()}"
