@@ -1678,10 +1678,10 @@ def test_skill_versions_include_nested_files_and_same_length_edits(tmp_path, mon
 def test_push_skips_transient_temp_files(tmp_path: Path) -> None:
     from qwenpaw_worker.sync import _skip_background_push
 
-    assert _skip_background_push(Path(".qwenpaw.secret/providers/builtin/.openrouter.4w9essg6.tmp"))
+    assert _skip_background_push(Path("workspace/providers/.catalog.4w9essg6.tmp"))
     assert _skip_background_push(Path(".qwenpaw/workspaces/default/.chats.json.c30521d739a398c7.tmp"))
     assert _skip_background_push(Path("notes/report.partial"))
-    assert not _skip_background_push(Path(".qwenpaw.secret/providers/builtin/openrouter.json"))
+    assert not _skip_background_push(Path("workspace/providers/catalog.json"))
     assert not _skip_background_push(Path("workspace/result.md"))
 
 
